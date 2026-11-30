@@ -119,7 +119,7 @@ describe('camera scanner lifecycle', () => {
         expect(p.onScan).toHaveBeenCalledTimes(1); expect(p.onScan).toHaveBeenCalledWith('12345670001');
         expect(track.stop).toHaveBeenCalled(); expect(p.onClose).not.toHaveBeenCalled();
         await act(async () => processing.resolve());
-        expect(screen.getByRole('status').textContent).toBe('Scan successful');
+        expect(screen.getByRole('status').textContent).toBe('Product found.');
         await waitFor(() => expect(p.onClose).toHaveBeenCalledTimes(1));
     });
     it('requires repeated live frames and stops before calling the parent', async () => {
@@ -128,6 +128,25 @@ describe('camera scanner lifecycle', () => {
         await waitFor(() => expect(p.onScan).toHaveBeenCalledWith('6370A933HA'));
         expect(decode).toHaveBeenCalledTimes(2); expect(track.stop).toHaveBeenCalled();
         expect(p.onScan).toHaveBeenCalledTimes(1);
+    });
+    it('confirms the same UPC-A when the two engines use different GTIN lengths', async () => {
+        decode.mockResolvedValueOnce({ text: '012345678905' }).mockResolvedValueOnce({ text: '0012345678905' });
+        const p = props(); render(<CameraScannerModal {...p} />);
+        await waitFor(() => expect(p.onScan).toHaveBeenCalledWith('0012345678905'));
+        expect(p.onScan).toHaveBeenCalledTimes(1);
+    });
+    it('uses the wide decode region without requesting another camera', async () => {
+        render(<CameraScannerModal {...props()} />); await ready();
+        const select = screen.getByLabelText('Scan area');
+        select.closest('details').open = true;
+        fireEvent.change(select, { target: { value: 'wide' } });
+        await waitFor(() => expect(decode).toHaveBeenCalledWith(expect.anything(), expect.any(Number), false, 'wide'));
+        expect(getUserMedia).toHaveBeenCalledTimes(1);
+    });
+    it('relaxes only the default camera request if the browser rejects its constraints', async () => {
+        getUserMedia.mockRejectedValueOnce(Object.assign(new Error('incompatible'), { name: 'OverconstrainedError' }));
+        render(<CameraScannerModal {...props()} />); await ready();
+        expect(getUserMedia).toHaveBeenNthCalledWith(2, { audio: false, video: true });
     });
     it('ignores late decode results after unmount', async () => {
         const frame = deferred(); decode.mockReturnValue(frame.promise);
@@ -145,13 +164,14 @@ describe('camera scanner lifecycle', () => {
         const p = props(); p.onScan.mockResolvedValue({ found: false });
         render(<CameraScannerModal {...p} />); await ready();
         fireEvent.change(screen.getByLabelText('Enter barcode manually'), { target: { value: 'UNKNOWN' } }); fireEvent.click(screen.getByText('Use code'));
-        await waitFor(() => expect(screen.getByRole('status').textContent).toContain('no matching part'));
+        await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Product not found.'));
+        expect(screen.getByLabelText('Enter barcode manually').value).toBe('UNKNOWN');
         expect(p.onClose).not.toHaveBeenCalled();
     });
     it('switches cameras only after releasing the previous stream and toggles supported torch', async () => {
         render(<CameraScannerModal {...props()} />); await ready();
         fireEvent.click(screen.getByLabelText('Turn flash on'));
-        await waitFor(() => expect(track.applyConstraints).toHaveBeenCalledWith({ advanced: [{ torch: true }] }));
+        await waitFor(() => expect(track.applyConstraints).toHaveBeenCalledWith({ advanced: [{ focusMode: 'continuous' }, { torch: true }] }));
         fireEvent.change(screen.getByLabelText('Choose camera'), { target: { value: 'front' } });
         await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
         expect(track.stop).toHaveBeenCalled();

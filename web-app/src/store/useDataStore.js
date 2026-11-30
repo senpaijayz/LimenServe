@@ -9,6 +9,7 @@ function formatProduct(product) {
     return {
         id: product.id,
         sku: product.sku,
+        ...(product.barcode != null ? { barcode: product.barcode } : {}),
         name: product.name,
         model: product.model,
         category: product.category,
@@ -181,7 +182,7 @@ const useDataStore = create((set, get) => ({
                     pageSize: 20,
                     q: query,
                     includeCategories: false,
-                });
+                }, { liveOnly: throwOnError });
                 const remoteProducts = (catalog.products ?? []).map(formatProduct);
 
                 mergedRemoteProducts = mergeProducts(mergedRemoteProducts, remoteProducts);

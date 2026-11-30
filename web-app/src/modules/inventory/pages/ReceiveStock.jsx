@@ -7,6 +7,7 @@ import { getProductCatalog, getSuppliers, receiveInventoryBatch } from '../../..
 import { getProductPartNumber } from '../../../utils/barcode';
 import { createIdempotencyKey } from '../../../utils/idempotency';
 import CameraScannerModal from '../../../components/ui/CameraScannerModal';
+import useDataStore from '../../../store/useDataStore';
 import { useLocator3DStore } from '../../locator3d/store/useLocator3DStore';
 import ReceivedStockHandoff from '../components/ReceivedStockHandoff';
 
@@ -124,6 +125,14 @@ export default function ReceiveStock() {
         <section className="overflow-hidden rounded-2xl border bg-white"><h2 className="border-b p-4 font-semibold">Receiving list · {draft.items.length} products</h2>{!draft.items.length && <p className="p-6 text-sm text-primary-500">Search or scan a part to start this receipt.</p>}<div className="divide-y">{draft.items.map((x) => <div key={x.productId} className="grid grid-cols-[minmax(0,1fr)_90px_40px] items-center gap-2 p-3 sm:gap-4"><div className="min-w-0"><p className="break-all font-mono text-sm font-bold">{x.partNumber}</p><p className="break-words text-sm">{x.description}</p><p className="mt-1 text-xs text-primary-500">Current: {x.currentStock} · Expected: {x.currentStock + Number(x.quantity || 0)}</p></div><label className="text-xs text-primary-500">Add quantity<input className={`${field} mt-1`} type="number" min="1" max="1000000" step="1" disabled={busy || uncertain} value={x.quantity} onChange={(e) => change({ items: draft.items.map((row) => row.productId === x.productId ? { ...row, quantity: e.target.value } : row) })} /></label><button className="min-h-11 rounded-lg text-red-700 hover:bg-red-50" disabled={busy || uncertain} aria-label={`Remove ${x.partNumber}`} onClick={() => change({ items: draft.items.filter((row) => row.productId !== x.productId) })}><Trash2 size={18} /></button></div>)}</div></section>
         {review && <section className="rounded-2xl border border-blue-200 bg-blue-50 p-4"><h2 className="font-bold">Review this receipt</h2><p className="mt-2 text-sm">{draft.items.length} distinct products · {units} incoming units. Supplier: {suppliers.find((s) => s.id === draft.supplierId)?.name || 'Not provided'}. All lines will be received together.</p><p className="mt-2 text-xs">Displayed stock is a snapshot. The server records the actual balances when it receives the stock.</p></section>}
         <footer data-theme-dock style={{ '--sidebar-width': sidebarCollapsed ? '5rem' : '16rem' }} className="fixed inset-x-0 bottom-0 z-30 border-t bg-white p-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-lg lg:left-[var(--sidebar-width,0px)]"><div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2"><p className="text-sm font-semibold">{draft.items.length} products · {units} incoming units</p><div className="flex flex-wrap gap-2"><button className="btn btn-secondary" disabled={busy || uncertain} onClick={discard}>Discard Draft</button><button className="btn btn-secondary" disabled={busy} onClick={() => { try { localStorage.setItem(storageKey, JSON.stringify(draft)); setDraftStatus('Draft Saved'); } catch { setError('Draft storage is unavailable.'); } }}>Save Draft</button><button className="btn btn-primary" disabled={busy || !draft.items.length} onClick={() => { if (review || uncertain) void receive(); else setReview(true); }}>{busy ? 'Receiving...' : uncertain ? 'Check / retry receipt' : review ? 'Confirm Receive Stock' : 'Review & Receive Stock'}</button></div></div></footer>
-        <CameraScannerModal isOpen={camera} onClose={() => setCamera(false)} onScan={(value) => { setCamera(false); void scan(value); }} />
+        <CameraScannerModal
+            isOpen={camera}
+            onClose={() => setCamera(false)}
+            onScan={async (value) => {
+                const product = await useDataStore.getState().findProduct(value, { throwOnError: true });
+                return { found: Boolean(product), product };
+            }}
+            onMatch={(product) => { if (product) add(product); }}
+        />
     </div>;
 }

@@ -14,7 +14,7 @@ describe('scanner catalogue integration', () => {
     it('looks up the validated value remotely and returns the matching product', async () => {
         getProductCatalog.mockResolvedValue({ products: [{ id: 'one', sku: '6370A933HA', name: 'Lock', stock: 4 }] });
         const result = await useDataStore.getState().findProduct('6370A933HA', { throwOnError: true });
-        expect(getProductCatalog).toHaveBeenCalledWith(expect.objectContaining({ q: '6370A933HA', includeCategories: false }));
+        expect(getProductCatalog).toHaveBeenCalledWith(expect.objectContaining({ q: '6370A933HA', includeCategories: false }), { liveOnly: true });
         expect(result.sku).toBe('6370A933HA'); expect(result.quantity).toBe(4);
     });
     it('distinguishes lookup failure from no matching part without changing legacy callers', async () => {
@@ -24,5 +24,17 @@ describe('scanner catalogue integration', () => {
         expect(await useDataStore.getState().findProduct('MD094120')).toBeNull();
         getProductCatalog.mockResolvedValue({ products: [] });
         expect(await useDataStore.getState().findProduct('MD094120', { throwOnError: true })).toBeNull();
+    });
+    it('can find an EAN-13 registration from the zero-padded GS1-128 product GTIN', async () => {
+        getProductCatalog.mockImplementation(async ({ q }) => ({
+            products: q === '5901234123457' ? [{ id: 'gs1-part', sku: q, name: 'Filter' }] : [],
+        }));
+        const result = await useDataStore.getState().findProduct('05901234123457', { throwOnError: true });
+        expect(result?.id).toBe('gs1-part');
+        expect(getProductCatalog.mock.calls.map(([parameters]) => parameters.q)).toEqual(['05901234123457', '5901234123457']);
+    });
+    it('preserves the existing barcode identifier if the catalog result supplies one', async () => {
+        getProductCatalog.mockResolvedValue({ products: [{ id: 'labeled-part', sku: 'PART-1', barcode: 'BOX7890' }] });
+        expect(await useDataStore.getState().findProduct('BOX7890', { throwOnError: true })).toMatchObject({ id: 'labeled-part', barcode: 'BOX7890' });
     });
 });

@@ -1108,14 +1108,14 @@ const InventoryList = () => {
                 isOpen={showCameraScanner}
                 onClose={() => setShowCameraScanner(false)}
                 onScan={async (barcode) => {
-                    if (barcode) {
-                        handleSearchQueryChange(barcode);
-                        const matchedProduct = await lookupAndPreviewProduct(barcode, { throwOnError: true });
-                        if (matchedProduct) {
-                            handleSearchQueryChange(getProductPartNumber(matchedProduct));
-                        }
-                        return { found: Boolean(matchedProduct) };
-                    }
+                    const product = findProductByIdentifier(visibleProducts, barcode)
+                        || await findProduct(barcode, { throwOnError: true });
+                    return { found: Boolean(product), product };
+                }}
+                onMatch={(product) => {
+                    if (!product) return;
+                    handleSearchQueryChange(getProductPartNumber(product));
+                    openPreview(product);
                 }}
             />
 

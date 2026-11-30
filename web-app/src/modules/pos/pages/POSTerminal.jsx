@@ -34,7 +34,7 @@ import { checkCartPrices } from '../utils/priceCheck';
 import { hasPositivePartPrice } from '../../../utils/catalogPrice';
 import { getCartStockIssues } from '../utils/stockAvailability';
 import useProductCatalog from '../../../hooks/useProductCatalog';
-import { buildProductBarcodeValue, getBarcodeLookupCandidates, findProductByIdentifier } from '../../../utils/barcode';
+import { buildProductBarcodeValue, findProductByIdentifier } from '../../../utils/barcode';
 
 const PAGE_SIZE = 14;
 
@@ -204,21 +204,15 @@ const POSTerminalWorkspace = ({owner}) => {
     const handleBarcodeScanned = async (barcode) => {
         if (!barcode) return;
 
-        const lookupCandidates = getBarcodeLookupCandidates(barcode);
-        const searchValue = lookupCandidates[lookupCandidates.length - 1] || String(barcode).trim();
-        setSearchQuery(searchValue);
-        setCurrentPage(1);
-
         const localProduct = findProductByIdentifier(visibleProducts, barcode);
         const product = localProduct || await findProduct(barcode, { throwOnError: true });
+        setSearchQuery(product?.sku || String(barcode).trim());
+        setCurrentPage(1);
 
         if (product) {
-            setSearchQuery(product.sku || searchValue);
             success(`Scanned: ${product.name}. Select it from the results to add to cart.`);
-        } else {
-            console.warn(`Barcode not found in inventory: ${barcode}`);
         }
-        return { found: Boolean(product) };
+        return { found: Boolean(product), product };
     };
 
     const handleAddService = async (serviceItem) => {

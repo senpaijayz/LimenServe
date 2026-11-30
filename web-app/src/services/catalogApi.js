@@ -408,7 +408,7 @@ function getFallbackVehicleFitmentOptions(model = '') {
 
 
 
-export async function getProductCatalog(params = {}) {
+export async function getProductCatalog(params = {}, { liveOnly = false } = {}) {
   try {
     const cacheKey = buildRequestKey('catalog-products', params);
     return await withCachedRequest(cacheKey, CATALOG_CACHE_TTL_MS, async () => {
@@ -422,9 +422,9 @@ export async function getProductCatalog(params = {}) {
       };
     });
   } catch (error) {
-    // The estimate must never substitute a bundled/older catalogue when the
-    // active pricelist cannot be verified by the server.
-    if (isNetworkFailure(error) && params.source !== 'estimate') {
+    // Estimates and explicit scanner lookups must not substitute a bundled
+    // catalogue when the active one cannot be reached.
+    if (!liveOnly && isNetworkFailure(error) && params.source !== 'estimate') {
       return getFallbackCatalog(params);
     }
     extractApiError(error, 'Failed to load product catalog.');

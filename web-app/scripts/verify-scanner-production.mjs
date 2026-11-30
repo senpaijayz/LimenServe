@@ -20,6 +20,7 @@ const cases = [
     ['ean13', '5901234123457'], ['ean8', '96385074'], ['upca', '012345678905'], ['upce', '01234565'],
     ['code128', 'MD094120'], ['code39', '6370A933HA'], ['code93', 'MD094120'], ['interleaved2of5', '12345670'],
     ['rationalizedCodabar', 'A123456B'], ['qrcode', 'MD094120'], ['datamatrix', '6370A933HA'], ['pdf417', 'MD094120'], ['azteccode', '6370A933HA'],
+    ['gs1-128', '(01)05901234123457(10)BATCH-A(21)SERIAL9', '05901234123457'],
 ];
 
 async function probe(url, imageUrl) {
@@ -42,11 +43,14 @@ try {
     // An image document supplies the same origin without booting the app or
     // needing staff credentials / deployment environment variables.
     cli('open', `${base}/limen-app-icon-192.png`);
-    for (const [bcid, text] of cases) {
+    for (const [bcid, text, normalized] of cases) {
         const png = await bwip.toBuffer({ bcid, text, scale: 3, height: 20, padding: 20, backgroundcolor: 'FFFFFF', includecheck: bcid === 'code93' });
         const code = `(${probe.toString()})(${JSON.stringify(workerUrl)},${JSON.stringify(`data:image/png;base64,${png.toString('base64')}`)})`;
-        const result = JSON.parse(cli('eval', '--base64', Buffer.from(code).toString('base64')));
-        const expected = bcid === 'upca' ? `0${text}` : text;
+        // Large PNG fixtures can exceed the Windows command-line length.
+        const result = JSON.parse(execFileSync(binary, ['--session', session, 'eval', '--stdin'], {
+            input: code, encoding: 'utf8', timeout: 30000,
+        }));
+        const expected = normalized || (bcid === 'upca' ? `0${text}` : text);
         if (result.text !== expected) throw new Error(`${bcid}: expected ${expected}, received ${JSON.stringify(result)}`);
         process.stdout.write(`${bcid}: ${result.text} — built worker passed\n`);
     }

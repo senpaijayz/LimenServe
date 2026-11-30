@@ -1,11 +1,28 @@
+import { scanFramePlan } from './cameraScanFrames';
+import { validateDetectedScan, withTimeout } from './scannerPolicy';
+
+const NATIVE_FORMATS = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'codabar', 'qr_code', 'data_matrix', 'pdf417', 'aztec'];
+
+async function nativeDetector() {
+    const Detector = globalThis.BarcodeDetector;
+    if (typeof Detector?.getSupportedFormats !== 'function') return null;
+    const supported = await Detector.getSupportedFormats();
+    const formats = NATIVE_FORMATS.filter((format) => supported.includes(format));
+    return formats.length ? new Detector({ formats }) : null;
+}
+
 export function createScannerDecoder() {
     const canvas = document.createElement('canvas');
     const context = canvas.getContext('2d', { willReadFrequently: true });
     if (!context) throw new Error('Canvas unavailable');
-    const worker = new Worker(new URL('./barcodeDecoder.worker.js', import.meta.url), { type: 'module' });
+    const controller = new AbortController();
+    let worker = null;
     let waiting = null;
     let closed = false;
+    let busy = false;
     let warmed = false;
+    let workerFailed = false;
+    let detector;
     const finish = (error, result) => {
         if (!waiting) return;
         clearTimeout(waiting.timer);
@@ -13,43 +30,77 @@ export function createScannerDecoder() {
         waiting = null;
         if (error) reject(error); else { warmed = true; resolve(result); }
     };
-    worker.onmessage = ({ data }) => finish(data.error ? new Error(data.error) : null, data);
-    worker.onerror = () => finish(new Error('Decoder unavailable'));
+    const disableWorker = (error) => {
+        workerFailed = true;
+        worker?.terminate();
+        worker = null;
+        finish(error);
+    };
+    const runWorker = (tryHarder, recoverLighting) => {
+        if (workerFailed) throw new Error('Decoder unavailable');
+        if (!worker) {
+            worker = new Worker(new URL('./barcodeDecoder.worker.js', import.meta.url), { type: 'module' });
+            worker.onmessage = ({ data }) => data.error ? disableWorker(new Error(data.error)) : finish(null, data);
+            worker.onerror = () => disableWorker(new Error('Decoder unavailable'));
+        }
+        const width = canvas.width; const height = canvas.height;
+        const rgba = context.getImageData(0, 0, width, height).data;
+        return new Promise((resolve, reject) => {
+            waiting = { resolve, reject, timer: setTimeout(() => {
+                disableWorker(new Error('Decoder timed out'));
+            }, warmed ? 4000 : 12000) };
+            try { worker.postMessage({ pixels: rgba.buffer, width, height, tryHarder, recoverLighting }, [rgba.buffer]); }
+            catch (error) { disableWorker(error); }
+        });
+    };
     return {
-        async decode(source, attempt = 0, photo = false) {
-            if (closed || waiting) throw new Error('Decoder unavailable');
+        async decode(source, attempt = 0, photo = false, region = 'focused') {
+            if (closed || busy) throw new Error('Decoder unavailable');
             const width = source.videoWidth || source.naturalWidth || source.width;
             const height = source.videoHeight || source.naturalHeight || source.height;
-            if (!width || !height || !context) return { text: '' };
-            // Alternate full frame, center crop, and a 90-degree rotation. This
-            // reads vertical labels too, without asking users to rotate a phone.
-            const rotate = attempt % 4 === 1;
-            const bands = [0.18, 0.34, 0.48, 0.58];
-            const band = photo && attempt >= 4;
-            const fraction = attempt % 4 === 2 ? 0.65 : 1;
-            const sw = width * fraction;
-            const sh = band ? height * 0.3 : height * fraction;
-            const sx = (width - sw) / 2;
-            const sy = band ? height * bands[(attempt - 4) % bands.length] : (height - sh) / 2;
-            const scale = Math.min(1, (photo ? 1800 : 1280) / Math.max(sw, sh));
-            const dw = Math.round(sw * scale); const dh = Math.round(sh * scale);
-            canvas.width = rotate ? dh : dw; canvas.height = rotate ? dw : dh;
-            context.save();
-            if (rotate) { context.translate(canvas.width, 0); context.rotate(Math.PI / 2); }
-            context.drawImage(source, sx, sy, sw, sh, 0, 0, dw, dh);
-            context.restore();
-            const rgba = context.getImageData(0, 0, canvas.width, canvas.height).data;
-            const contrast = attempt % 4 === 3;
-            if (contrast) for (let i = 0; i < rgba.length; i += 4) for (let channel = 0; channel < 3; channel++) rgba[i + channel] = (rgba[i + channel] - 128) * 1.5 + 128;
-            return new Promise((resolve, reject) => {
-                waiting = { resolve, reject, timer: setTimeout(() => {
-                    closed = true; worker.terminate(); finish(new Error('Decoder timed out'));
-                }, warmed ? 4000 : 12000) };
-                worker.postMessage({ pixels: rgba.buffer, width: canvas.width, height: canvas.height }, [rgba.buffer]);
-            });
+            if (!width || !height) return { text: '' };
+            busy = true;
+            try {
+                const plan = scanFramePlan(width, height, attempt, photo, region);
+                canvas.width = plan.rotate ? plan.height : plan.width;
+                canvas.height = plan.rotate ? plan.width : plan.height;
+                context.save();
+                if (plan.rotate) { context.translate(canvas.width, 0); context.rotate(Math.PI / 2); }
+                context.drawImage(source, plan.x, plan.y, plan.w, plan.h, 0, 0, plan.width, plan.height);
+                context.restore();
+                let invalid = false;
+                try {
+                    if (detector === undefined) detector = await withTimeout(nativeDetector(), 350, controller.signal);
+                    if (closed) return { text: '' };
+                    if (detector) {
+                        const results = await withTimeout(detector.detect(canvas), 450, controller.signal);
+                        const distance = ({ boundingBox: box }) => box
+                            ? Math.hypot((box.x + box.width / 2) / canvas.width - 0.5, (box.y + box.height / 2) / canvas.height - 0.5) : 0;
+                        for (const match of [...results].sort((a, b) => distance(a) - distance(b))) {
+                            // Native results don't always identify the FNC1 marker.
+                            // Let ZXing interpret structured Code 128 when in doubt.
+                            if (match.format === 'code_128' && /^(?:\]C1|\(?01\)?\d{14})/.test(match.rawValue)) continue;
+                            const text = validateDetectedScan(match.rawValue);
+                            if (text) return { text, format: match.format };
+                            invalid = true;
+                        }
+                    }
+                } catch { detector = null; }
+                if (closed) return { text: '' };
+                try {
+                    const result = await runWorker(plan.tryHarder, attempt % 4 === 3);
+                    return !result.text && invalid ? { text: '', unsupported: true } : result;
+                } catch (error) {
+                    if (closed || detector) return invalid ? { text: '', unsupported: true } : { text: '' };
+                    throw error;
+                }
+            } finally { busy = false; }
         },
         close() {
-            closed = true; worker.terminate(); finish(new Error('Decoder closed'));
+            if (closed) return;
+            closed = true;
+            controller.abort();
+            disableWorker(new Error('Decoder closed'));
             canvas.width = 0; canvas.height = 0;
         },
     };

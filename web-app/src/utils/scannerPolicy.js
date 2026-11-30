@@ -1,10 +1,26 @@
-import { normalizeBarcodeToken } from './barcode';
+import { isValidGtin, normalizeBarcodeToken } from './barcode';
 
 // Product identifiers only: decoded QR content is never opened as a URL or HTML.
 export function validateScan(value) {
     if (typeof value !== 'string' || value.length > 160 || [...value].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)) return '';
     const code = normalizeBarcodeToken(value);
     return /^[A-Z0-9][A-Z0-9._/-]{1,127}$/.test(code) ? code : '';
+}
+
+export function validateDetectedScan(value, symbologyIdentifier) {
+    if (typeof value !== 'string') return '';
+    const gs1 = symbologyIdentifier === ']C1' || value.startsWith(']C1');
+    if (!gs1) return validateScan(value);
+    // AI 01 at the start identifies the product. Do not look up a serial,
+    // batch, pallet, or "contained item" GTIN as if it were the product.
+    const gtin = value.replace(/^\]C1/, '').match(/^(?:01|\(01\))(\d{14})/)?.[1];
+    return gtin && isValidGtin(gtin) ? gtin : '';
+}
+
+// Native UPC-A may be emitted as 12 digits while ZXing reads the same
+// symbol as 13. Either representation can confirm the same live label.
+export function scanConfirmationKey(code) {
+    return code.length === 12 && isValidGtin(code) ? `0${code}` : code;
 }
 
 export function cameraError(error) {

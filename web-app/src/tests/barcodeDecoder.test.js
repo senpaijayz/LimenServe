@@ -58,6 +58,16 @@ describe('real ZXing worker decoding', () => {
         postMessage.mockClear(); await self.onmessage({ data: frame('code39', 'MD094120', black, white) });
         expect(postMessage.mock.calls[0][0].text).toBe('MD094120');
     });
+    it('extracts the validated GTIN from GS1-128 including variable-length accessory data', async () => {
+        postMessage.mockClear();
+        await self.onmessage({ data: frame('gs1-128', '(01)05901234123457(10)BATCH-A(21)SERIAL9') });
+        expect(postMessage.mock.calls[0][0]).toEqual({ text: '05901234123457', format: 'Code128' });
+    });
+    it('does not pass a decoded URL into the product lookup', async () => {
+        postMessage.mockClear();
+        await self.onmessage({ data: frame('qrcode', 'https://example.com/product') });
+        expect(postMessage.mock.calls[0][0]).toEqual({ text: '', unsupported: true });
+    });
     it('treats blank frames as normal, not camera errors', async () => {
         postMessage.mockClear(); await self.onmessage({ data: { pixels: new Uint8ClampedArray(320 * 200 * 4).fill(255).buffer, width: 320, height: 200 } });
         expect(postMessage.mock.calls[0][0]).toEqual({ text: '' });

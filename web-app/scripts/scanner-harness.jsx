@@ -22,16 +22,24 @@ window.scannerTest = {
     async decodeCases() {
         const decoder = createScannerDecoder(); const results = [];
         try {
-            for (const [name, angle, size, filter] of [
+            for (const [name, angle, size, filter, offset = 0] of [
                 ['normal', 0, 1, 'none'], ['vertical', 90, 1, 'none'], ['tilted', 12, 1, 'none'],
                 ['small', 0, 0.5, 'none'], ['large', 0, 1.6, 'none'],
                 ['dim', 0, 1, 'brightness(0.35)'], ['bright', 0, 1, 'brightness(1.7)'], ['mild blur', 0, 1, 'blur(0.6px)'],
+                ['uneven lighting', 6, 0.8, 'none'], ['glare', 0, 1, 'none'], ['edge of view', 0, 1, 'none', -330],
             ]) {
                 const code = symbol(); const frame = document.createElement('canvas'); frame.width = 1280; frame.height = 960;
                 const ctx = frame.getContext('2d'); ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 1280, 960);
-                ctx.translate(640, 480); ctx.rotate(angle * Math.PI / 180); ctx.scale(size, size); ctx.drawImage(code, -code.width / 2, -code.height / 2);
+                ctx.translate(640, 480 + offset); ctx.rotate(angle * Math.PI / 180); ctx.scale(size, size); ctx.drawImage(code, -code.width / 2, -code.height / 2);
                 const adjusted = document.createElement('canvas'); adjusted.width = frame.width; adjusted.height = frame.height;
                 const output = adjusted.getContext('2d'); output.filter = filter; output.drawImage(frame, 0, 0);
+                if (name === 'uneven lighting' || name === 'glare') {
+                    output.filter = 'none';
+                    const lighting = name === 'glare' ? output.createRadialGradient(620, 462, 4, 620, 462, 95) : output.createLinearGradient(350, 0, 1000, 0);
+                    lighting.addColorStop(0, name === 'glare' ? 'rgba(255, 255, 255, .86)' : 'rgba(20, 20, 20, .60)');
+                    lighting.addColorStop(1, 'transparent');
+                    output.fillStyle = lighting; output.fillRect(0, 0, 1280, 960);
+                }
                 let result; const start = performance.now();
                 for (let attempt = 0; attempt < 4; attempt++) { result = await decoder.decode(adjusted, attempt); if (result.text) break; }
                 results.push({ name, code: result.text, ms: Math.round(performance.now() - start) });
@@ -43,7 +51,7 @@ window.scannerTest = {
     fakeCamera(kind = 'barcode') {
         // Real MediaStream/video/worker pipeline, synthetic label source. This
         // does NOT stand in for physical iPhone/Android acceptance testing.
-        const frame = kind === 'part-number' ? textLabel() : symbol();
+        const frame = kind === 'part-number' ? textLabel() : symbol('code39', kind === 'unknown' ? 'UNKNOWN-01' : 'MD094120');
         Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { configurable: true, value: async () => {
             fakeStream = frame.captureStream(10);
             const track = fakeStream.getVideoTracks()[0];
@@ -84,7 +92,11 @@ export default function Harness() {
         <button onClick={() => setOpen(true)}>Open scanner</button>
         <output aria-label="Label accuracy results">{checks}</output>
         <output aria-label="Scanned results">{values.join(', ')}</output>
-        <CameraScannerModal isOpen={open} onClose={() => setOpen(false)} onScan={async (value) => { setValues((old) => [...old, value]); return { found: true }; }} />
+        <CameraScannerModal isOpen={open} onClose={() => setOpen(false)} onScan={async (value) => {
+            setValues((old) => [...old, value]);
+            const product = { MD094120: { name: 'Oil filter' }, '6370A933HA': { name: 'Door lock' } }[value];
+            return { found: Boolean(product), product };
+        }} />
     </main>;
 }
 createRoot(document.getElementById('root')).render(<Harness />);

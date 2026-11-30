@@ -2,22 +2,25 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { Camera, Check, ImageUp, Loader2, RefreshCw, ScanText, SwitchCamera, Zap, ZapOff } from 'lucide-react';
 import Modal from './Modal';
 import Button from './Button';
-import { cameraError, claimCamera, stopTracks, validateScan, withTimeout } from '../../utils/scannerPolicy';
+import { cameraError, claimCamera, scanConfirmationKey, stopTracks, validateScan, withTimeout } from '../../utils/scannerPolicy';
 import { createScannerDecoder } from '../../utils/scannerDecoder';
+import { cameraControlConstraints, cameraTuning, scanGuide } from '../../utils/cameraScanFrames';
 import { capturePartNumberFrame, preparePartNumberPhoto } from '../../utils/partNumberImage';
 import './cameraScanner.css';
 
 // Fresh session per open; new parent callbacks do not restart a camera.
-export default function CameraScannerModal({ isOpen, onClose, onScan }) {
-    return isOpen ? <ScannerSession onClose={onClose} onScan={onScan} /> : null;
+export default function CameraScannerModal({ isOpen, onClose, onScan, onMatch }) {
+    return isOpen ? <ScannerSession onClose={onClose} onScan={onScan} onMatch={onMatch} /> : null;
 }
 
-function ScannerSession({ onClose, onScan }) {
+function ScannerSession({ onClose, onScan, onMatch }) {
     const id = useId();
     const videoRef = useRef(null);
     const rootRef = useRef(null);
-    const callbacks = useRef({ onClose, onScan });
-    useEffect(() => { callbacks.current = { onClose, onScan }; }, [onClose, onScan]);
+    const callbacks = useRef({ onClose, onScan, onMatch });
+    useEffect(() => { callbacks.current = { onClose, onScan, onMatch }; }, [onClose, onScan, onMatch]);
+    const region = useRef('focused');
+    const barcodeSeenAt = useRef(0);
     const alive = useRef(true);
     const session = useRef(null);
     const locked = useRef(false);
@@ -36,6 +39,10 @@ function ScannerSession({ onClose, onScan }) {
     const [state, setState] = useState('initializing');
     const [message, setMessage] = useState('Preparing scanner…');
     const [detected, setDetected] = useState('');
+    const [matchedProduct, setMatchedProduct] = useState(null);
+    const [scanArea, setScanArea] = useState('focused');
+    const [guide, setGuide] = useState();
+    const [videoResolution, setVideoResolution] = useState('');
     const [manualCode, setManualCode] = useState('');
     const [torchAvailable, setTorchAvailable] = useState(false);
     const [torchOn, setTorchOn] = useState(false);
@@ -44,7 +51,7 @@ function ScannerSession({ onClose, onScan }) {
     const [activeCameraId, setActiveCameraId] = useState('');
 
     const stop = () => session.current?.stop();
-    const close = () => { alive.current = false; stop(); photoJob.current?.close(); textJob.current?.abort(); clearTimeout(closeTimer.current); callbacks.current.onClose(); };
+    const close = () => { alive.current = false; stop(); photoJob.current?.close(); textJob.current?.abort(); clearTimeout(processingTimer.current); clearTimeout(closeTimer.current); callbacks.current.onClose(); };
     useEffect(() => {
         alive.current = true;
         return () => {
@@ -65,7 +72,7 @@ function ScannerSession({ onClose, onScan }) {
                 event.preventDefault(); event.stopImmediatePropagation();
                 dialog.querySelector('[aria-label="Close modal"]')?.click();
             } else if (event.key === 'Tab') {
-                const targets = [...dialog.querySelectorAll('button, input, select, [tabindex="0"]')].filter((item) => !item.disabled && item.tabIndex >= 0);
+                const targets = [...dialog.querySelectorAll('button, input, select, summary, [tabindex="0"]')].filter((item) => !item.disabled && item.tabIndex >= 0);
                 const first = targets[0]; const last = targets.at(-1);
                 if (event.shiftKey && (document.activeElement === first || !targets.includes(document.activeElement))) { event.preventDefault(); last?.focus(); }
                 else if (!event.shiftKey && (document.activeElement === last || !targets.includes(document.activeElement))) { event.preventDefault(); first?.focus(); }
@@ -74,6 +81,29 @@ function ScannerSession({ onClose, onScan }) {
         document.addEventListener('keydown', keyboard, true);
         return () => { document.removeEventListener('keydown', keyboard, true); if (previous?.isConnected) previous.focus(); };
     }, []);
+
+    useEffect(() => {
+        region.current = scanArea;
+        const video = videoRef.current;
+        if (!video) return undefined;
+        const resize = () => {
+            const { videoWidth, videoHeight, clientWidth, clientHeight } = video;
+            setGuide(scanGuide(videoWidth, videoHeight, clientWidth, clientHeight, scanArea));
+            setVideoResolution(videoWidth && videoHeight ? `${videoWidth} × ${videoHeight}` : '');
+        };
+        resize();
+        video.addEventListener('loadedmetadata', resize);
+        video.addEventListener('resize', resize);
+        const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(resize) : null;
+        observer?.observe(video);
+        window.addEventListener('resize', resize);
+        return () => {
+            observer?.disconnect();
+            window.removeEventListener('resize', resize);
+            video.removeEventListener('loadedmetadata', resize);
+            video.removeEventListener('resize', resize);
+        };
+    }, [scanArea]);
 
     const completeRef = useRef(null);
     useEffect(() => {
@@ -93,10 +123,17 @@ function ScannerSession({ onClose, onScan }) {
                 const result = await callbacks.current.onScan(code);
                 if (!alive.current) return;
                 if (result?.found === false) {
-                    setState('not-found'); setDetected(''); setMessage('Number read, but no matching part was found. Check the printed number or try another label.'); locked.current = false; return;
+                    setState('not-found'); setDetected(''); setManualCode(code);
+                    setMessage('Product not found. Check the code or try another label. If it’s a new item, register it in Product Management before scanning it again.');
+                    locked.current = false; return;
                 }
-                setState('success'); setMessage('Scan successful');
-                closeTimer.current = setTimeout(() => { if (alive.current) callbacks.current.onClose(); }, 650);
+                setMatchedProduct(result?.product || null);
+                setState('success'); setMessage(result?.message || 'Product found.');
+                closeTimer.current = setTimeout(() => {
+                    if (!alive.current) return;
+                    callbacks.current.onClose();
+                    callbacks.current.onMatch?.(result?.product);
+                }, result?.product ? 1100 : 650);
             } catch {
                 if (!alive.current) return;
                 // Never automatically retry a parent action that may mutate data.
@@ -107,13 +144,15 @@ function ScannerSession({ onClose, onScan }) {
 
     useEffect(() => {
         let cancelled = false; let stream; let lease; let decoder; let frameTimer; let hintTimer;
-        let attempt = 0; let lastText = ''; let lastAt = 0; let repeated = 0; let lastFrameAt = Date.now(); let lastLabelAt = 0;
+        let attempt = 0; let lastText = ''; let lastAt = 0; let repeated = 0; let lastFrameAt = Date.now(); let lastLabelAt = 0; let lastPresented = 0;
         const controller = new AbortController();
         const video = videoRef.current;
         const clean = () => {
+            if (cancelled) return;
             cancelled = true; controller.abort(); clearTimeout(frameTimer); clearTimeout(hintTimer);
             decoder?.close(); stream?.getVideoTracks().forEach((track) => { track.onended = null; }); stopTracks(stream); lease?.release();
-            if (video?.srcObject === stream) video.srcObject = null;
+            if (session.current?.stop === clean) session.current.track = null;
+            if (video && video.srcObject === stream) video.srcObject = null;
             if (alive.current) setCameraRunning(false);
         };
         session.current = { stop: clean, track: null };
@@ -127,26 +166,36 @@ function ScannerSession({ onClose, onScan }) {
                 if (Date.now() - lastFrameAt > 7000) { fail({ name: 'TimeoutError' }); return; }
                 frameTimer = setTimeout(tick, 200); return;
             }
+            const presented = video.getVideoPlaybackQuality?.().totalVideoFrames;
+            if (presented && presented === lastPresented) {
+                if (Date.now() - lastFrameAt > 7000) { fail({ name: 'TimeoutError' }); return; }
+                frameTimer = setTimeout(tick, 140); return;
+            }
+            lastPresented = presented;
             lastFrameAt = Date.now();
             const start = performance.now();
             try {
-                const result = await decoder.decode(video, attempt++);
+                const result = await decoder.decode(video, attempt++, false, region.current);
                 if (cancelled) return;
                 if (result.text) {
                     const code = validateScan(result.text);
                     if (!code) update('invalid', 'Code detected, but it is not a product identifier. Use the printed part number instead.');
                     else {
                         const now = Date.now();
-                        repeated = code === lastText && now - lastAt < 2500 ? repeated + 1 : 1;
-                        lastText = code; lastAt = now;
+                        barcodeSeenAt.current = now;
+                        const key = scanConfirmationKey(code);
+                        repeated = key === lastText && now - lastAt < 2500 ? repeated + 1 : 1;
+                        lastText = key; lastAt = now;
                         update('detected', 'Barcode detected. Hold steady to confirm…');
-                        if (repeated >= 2) { void completeRef.current(code); return; }
+                        if (repeated >= 2 && !manualEditing.current) { void completeRef.current(code); return; }
                     }
+                } else if (result.unsupported) {
+                    update('invalid', 'This barcode doesn’t contain a supported product identifier. Enter the printed barcode or part number below.');
                 } else if (lastText && Date.now() - lastAt > 2500) {
                     lastText = ''; repeated = 0;
                     update('scanning', 'Keep the barcode steady and entirely inside the camera view.');
                 }
-                if (!result.text && !lastText && attempt >= 8 && Date.now() - lastLabelAt > 8000 && !textUnavailable.current && !textJob.current) {
+                if (!result.text && !result.unsupported && !lastText && attempt >= 12 && Date.now() - lastLabelAt > 8000 && !textUnavailable.current && !textJob.current && !manualEditing.current) {
                     lastLabelAt = Date.now();
                     // One bounded text snapshot; barcode decoding keeps priority
                     // and continues while the on-device reader initializes.
@@ -164,7 +213,7 @@ function ScannerSession({ onClose, onScan }) {
         };
         const start = async () => {
             if (cancelled) return;
-            locked.current = false; setDetected(''); setLabelImage(''); setCandidates([]); setTorchAvailable(false); setTorchOn(false);
+            locked.current = false; barcodeSeenAt.current = 0; setDetected(''); setMatchedProduct(null); setLabelImage(''); setCandidates([]); setTorchAvailable(false); setTorchOn(false);
             if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
                 update('camera-error', 'Camera scanning needs HTTPS and a compatible browser. Open this page in Safari or Chrome, or use a photo or manual entry.'); return;
             }
@@ -172,29 +221,41 @@ function ScannerSession({ onClose, onScan }) {
                 lease = claimCamera();
                 update('permission', 'Allow camera access when your browser asks.');
                 const constraints = { ...(cameraId ? { deviceId: { exact: cameraId } } : { facingMode: { ideal: 'environment' } }), width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 24, max: 30 } };
-                stream = await withTimeout(lease.request(constraints), 15000, controller.signal);
+                try { stream = await withTimeout(lease.request(constraints), 15000, controller.signal); }
+                catch (error) {
+                    if (cancelled || cameraId || error?.name !== 'OverconstrainedError') throw error;
+                    stream = await withTimeout(lease.request(true), 15000, controller.signal);
+                }
                 if (cancelled) { stopTracks(stream); return; }
                 const track = stream.getVideoTracks()[0];
                 if (!track) throw Object.assign(new Error('No camera'), { name: 'NotFoundError' });
                 session.current.track = track;
-                setActiveCameraId(track.getSettings?.().deviceId || '');
+                const settings = track.getSettings?.() || {};
+                setActiveCameraId(settings.deviceId || '');
                 track.onended = () => { if (!cancelled) fail({ name: 'NotReadableError' }); };
+                const capabilities = track.getCapabilities?.() || {};
+                const initialControls = track.getConstraints?.() || (cameraId ? { deviceId: { exact: cameraId } } : {});
+                const tuning = cameraTuning(capabilities, settings, initialControls);
+                session.current.controls = tuning;
                 video.srcObject = stream;
                 update('initializing', 'Starting camera…');
                 await withTimeout(Promise.resolve(video.play()), 7000, controller.signal);
                 if (cancelled) return;
-                const capabilities = track.getCapabilities?.() || {};
-                setTorchAvailable(capabilities.torch === true); setCameraRunning(true);
-                if (capabilities.focusMode?.includes('continuous')) {
-                    void track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(() => {});
+                if (track.applyConstraints && (tuning.adjusted || Object.keys(tuning.automatic).length)) {
+                    try { await withTimeout(track.applyConstraints(cameraControlConstraints(tuning.base, tuning.automatic)), 2500, controller.signal); }
+                    catch { if (cancelled) return; session.current.controls = cameraTuning(capabilities, {}, initialControls); }
                 }
+                if (cancelled) return;
+                setTorchAvailable(capabilities.torch === true || capabilities.torch?.includes?.(true)); setCameraRunning(true);
                 void navigator.mediaDevices.enumerateDevices?.().then((devices) => {
                     if (!cancelled) setCameras(devices.filter((device) => device.kind === 'videoinput' && device.deviceId));
                 }).catch(() => {});
                 decoder = createScannerDecoder();
                 lastFrameAt = Date.now();
-                update('scanning', 'Ready to scan. Show a barcode or printed part number inside the frame.');
-                hintTimer = setTimeout(() => update('no-code', 'No number detected yet. Hold steady, move closer, or tilt the label to reduce glare.'), 10000);
+                update('scanning', 'Ready to scan. Position the barcode inside the scanning area.');
+                hintTimer = setTimeout(() => {
+                    if (!lastText && !textJob.current) update('no-code', 'Unable to read barcode. Try adjusting the distance or lighting, or tilt the label to reduce glare.');
+                }, 10000);
                 void tick();
             } catch (error) { if (!cancelled) fail(error); }
         };
@@ -217,11 +278,11 @@ function ScannerSession({ onClose, onScan }) {
         setCandidates([]); setLabelImage(''); stop(); setRestart((value) => value + 1);
     };
     const toggleTorch = async () => {
-        const track = session.current?.track;
+        const { track, controls } = session.current || {};
         if (!track || controlBusy) return;
         setControlBusy(true);
         try {
-            await track.applyConstraints({ advanced: [{ torch: !torchOn }] });
+            await track.applyConstraints(cameraControlConstraints(controls?.base || {}, controls?.automatic || {}, !torchOn));
             if (alive.current && session.current?.track === track) setTorchOn(!torchOn);
         } catch { if (alive.current && session.current?.track === track) { setTorchAvailable(false); setMessage('Flash is unavailable on this camera. Try brighter, even lighting.'); } }
         finally { if (alive.current) setControlBusy(false); }
@@ -249,7 +310,7 @@ function ScannerSession({ onClose, onScan }) {
                 if (!alive.current || controller.signal.aborted) return;
                 if (!background) setMessage(status === 'recognizing text' ? `Reading label… ${Math.round((progress || 0) * 100)}%` : 'Loading the label reader on this device…');
             } });
-            if (!alive.current || controller.signal.aborted || locked.current || (background && manualEditing.current)) return;
+            if (!alive.current || controller.signal.aborted || locked.current || (background && (manualEditing.current || Date.now() - barcodeSeenAt.current < 2700))) return;
             if (background && !result.candidates.length) { setMessage('Keep the barcode or printed number steady. Move closer if needed.'); return; }
             stop(); setLabelImage(preview);
             setCandidates(result.candidates); setManualCode(result.candidates[0] || ''); setState('text-review');
@@ -294,7 +355,7 @@ function ScannerSession({ onClose, onScan }) {
                 if (job.cancelled) return;
                 const result = await decoder.decode(image, attempt, true);
                 if (job.cancelled) return;
-                if (result.text) { void completeRef.current(result.text); return; }
+                if (validateScan(result.text)) { void completeRef.current(result.text); return; }
             }
             // Same photo, same scanner: use label text only if no barcode was decoded.
             job.close(); if (photoJob.current === job) photoJob.current = null;
@@ -310,12 +371,22 @@ function ScannerSession({ onClose, onScan }) {
             <p className="scanner-label-help"><ScanText size={17} aria-hidden="true" />Automatic barcode + part-number detection</p>
             <div className={`barcode-viewport ${detected ? 'barcode-accepted' : ''} ${labelImage ? 'barcode-label-found' : ''}`}>
                 <video ref={videoRef} muted playsInline autoPlay aria-label="Barcode camera preview" className={labelImage ? 'hidden' : ''} />
-                {labelImage ? <img src={labelImage} alt="Captured product label to compare with the detected number" /> : <div className="barcode-guide" aria-hidden="true"><span /></div>}
+                {labelImage ? <img src={labelImage} alt="Captured product label to compare with the detected number" /> : cameraRunning && <div className={`barcode-guide ${state === 'detected' ? 'barcode-guide-detected' : ''}`} style={guide} aria-hidden="true"><span /><i /><i /><i /><i /></div>}
                 {['initializing', 'permission'].includes(state) && <div className="barcode-camera-state"><Loader2 className="motion-safe:animate-spin" /><span>{state === 'permission' ? 'Camera permission' : 'Starting camera'}</span></div>}
                 {['camera-error', 'permission-denied', 'paused'].includes(state) && <div className="barcode-camera-state"><Camera size={30} /><span>Camera unavailable</span></div>}
                 {state === 'text-reading' && <div className="barcode-camera-state"><Loader2 className="motion-safe:animate-spin" /><span>Reading label on your device</span></div>}
-                {detected && <div className="barcode-camera-state"><Check size={32} /><strong>{labelImage ? 'Part number confirmed' : 'Barcode detected'}</strong><code>{detected}</code></div>}
+                {detected && <div className="barcode-camera-state">
+                    {state === 'processing' ? <Loader2 className="motion-safe:animate-spin" size={28} aria-hidden="true" /> : <Check size={28} aria-hidden="true" />}
+                    <strong>{state === 'success' ? 'Product found' : labelImage ? 'Part number confirmed' : 'Barcode detected'}</strong>
+                    <code>{detected}</code>{matchedProduct?.name && <span>{matchedProduct.name}</span>}
+                </div>}
             </div>
+            <details className="scanner-options">
+                <summary>Scan area and supported formats</summary>
+                <label>Scan area <select aria-label="Scan area" value={scanArea} onChange={(event) => setScanArea(event.target.value)} disabled={busy}><option value="focused">Focused</option><option value="wide">Wide</option></select></label>
+                {cameraRunning && videoResolution && <p>Camera resolution: {videoResolution}</p>}
+                <p>Reads UPC, EAN, Code 128, GS1-128 product GTINs, Code 39/93, Interleaved 2 of 5, Codabar, and supported 2D codes. For Code 11, Standard 2 of 5, or MSI Plessey, enter the printed number manually.</p>
+            </details>
             <p className="barcode-status" role="status" aria-live="polite">{message}</p>
             {state === 'text-reading' && <Button variant="secondary" onClick={cancelRead}>Cancel reading</Button>}
             <div className="barcode-controls">

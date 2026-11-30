@@ -41,6 +41,14 @@ describe('catalog product part-number lookup', () => {
     await expect(getProductCatalog({ source: 'estimate', q: 'T-SHIRT' })).rejects.toThrow('Failed to load product catalog.');
   });
 
+  it('reports a connection failure separately from a barcode with no catalog match', async () => {
+    const options = { q: 'SCANNER-PRODUCT-01' };
+    apiClientMock.get.mockRejectedValueOnce(new Error('Network unavailable'));
+    await expect(getProductCatalog(options, { liveOnly: true })).rejects.toThrow('Failed to load product catalog.');
+    apiClientMock.get.mockResolvedValueOnce({ data: { products: [] } });
+    await expect(getProductCatalog(options, { liveOnly: true })).resolves.toMatchObject({ products: [] });
+  });
+
   it('loads an exact existing product by encoded part number', async () => {
     apiClientMock.get.mockResolvedValue({
       data: {

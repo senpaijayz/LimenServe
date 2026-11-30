@@ -9,7 +9,13 @@ vi.mock('../services/catalogApi', () => ({
     getSuppliers: async () => [], getProductCatalog: mocks.catalog, receiveInventoryBatch: mocks.receive,
 }));
 vi.mock('../modules/locator3d/store/useLocator3DStore', () => ({ useLocator3DStore: { getState: () => ({ setRecentlyReceivedStock: mocks.received }) } }));
-vi.mock('../components/ui/CameraScannerModal', () => ({ default: ({ isOpen, onScan }) => isOpen ? <button onClick={() => onScan('MD094120')}>Read barcode fixture</button> : null }));
+vi.mock('../components/ui/CameraScannerModal', () => ({
+    default: ({ isOpen, onScan, onClose, onMatch }) => isOpen ? <button onClick={async () => {
+        const result = await onScan('MD094120');
+        if (!result.found) return;
+        onClose(); onMatch(result.product);
+    }}>Read barcode fixture</button> : null,
+}));
 import ReceiveStock from '../modules/inventory/pages/ReceiveStock';
 
 const product = { id: 'part-1', sku: 'MD094120', name: 'Oil filter', stock: 2 };

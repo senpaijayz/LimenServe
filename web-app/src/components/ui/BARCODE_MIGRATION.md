@@ -52,6 +52,15 @@ import BarcodeDisplay from '../../../components/ui/BarcodeDisplay';
 - Use `LargeBarcodeModal.jsx` whenever a barcode is intended to be scanned from a screen.
 - Use `CameraScannerModal.jsx` for camera scanning and image upload fallback.
 
+## Camera scanning
+
+- Native `BarcodeDetector` is used only for the formats the browser reports. ZXing-C++ runs in a self-hosted worker on misses, errors, and browsers without native detection. Camera frames and photos are decoded on-device.
+- The camera requests up to 1080p as a preference and checks the negotiated track. Focus, exposure, white balance and torch are adjusted only where the camera reports support. Open the scan-area panel to see the actual running resolution.
+- Focused and Wide guides map to the video image, excluding blank bars. The worker also checks the full frame and tries local illumination correction on occasional hard frames. Live reads need corroboration before the first product lookup.
+- Supported linear types include UPC-A/E, EAN-8/13, Code 128/39/93, Interleaved 2 of 5, Codabar, and GS1-128 when the code starts with a valid AI (01) product GTIN. QR, Data Matrix, PDF417, and Aztec remain available for product identifiers. Code 11, Standard 2 of 5, and MSI Plessey are not supported by the enabled readers; use printed/manual entry.
+- A scan cannot create a product. The catalog registers the part number as its primary scan identifier; a manufacturer number with no catalog match still needs manual part-number entry. POS shows the matched part for selection, Inventory opens its details, and Receive Stock adds it to the existing draft for review.
+- The local scanner harness and unit tests use generated symbols or simulated video; physical autofocus, torch, and label performance still require testing on the actual Windows webcams and Android cameras.
+
 ## When To Use Each Size
 
 - `small`: product cards, dense lists, compact previews.
