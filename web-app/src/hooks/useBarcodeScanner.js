@@ -5,8 +5,9 @@ import { validateScan } from '../utils/scannerPolicy';
  * Hook to intercept barcode scanner inputs.
  * Barcode scanners act like fast keyboards typically ending with an 'Enter' keypress.
  * @param {Function} onScan - Callback when a barcode is fully scanned
+ * @param {object} options - Optional listener scope and phase for forms with their own Enter action
  */
-const useBarcodeScanner = (onScan) => {
+const useBarcodeScanner = (onScan, { enabled = true, capture = false, shouldCapture } = {}) => {
     const buffer = useRef('');
     const lastKeyTime = useRef(0);
     const callback = useRef(onScan);
@@ -15,7 +16,7 @@ const useBarcodeScanner = (onScan) => {
 
     const handleKeyDown = useCallback((e) => {
         // Manual entry inside the camera modal must not submit a second POS scan.
-        if (document.querySelector('[data-barcode-scanner]') || e.ctrlKey || e.altKey || e.metaKey || e.repeat || e.isComposing) {
+        if (document.querySelector('[data-barcode-scanner]') || (shouldCapture && !shouldCapture(e)) || e.ctrlKey || e.altKey || e.metaKey || e.repeat || e.isComposing) {
             buffer.current = ''; return;
         }
         const currentTime = Date.now();
@@ -36,7 +37,7 @@ const useBarcodeScanner = (onScan) => {
                     console.warn('Hardware barcode lookup did not complete.');
                 });
                 // Optional: blur active element if it's an input trying to capture the scan
-                if (document.activeElement && document.activeElement.tagName === 'INPUT') {
+                if (document.activeElement?.tagName === 'INPUT') {
                     document.activeElement.blur();
                 }
             }
@@ -47,14 +48,16 @@ const useBarcodeScanner = (onScan) => {
         }
 
         lastKeyTime.current = currentTime;
-    }, []);
+    }, [shouldCapture]);
 
     useEffect(() => {
-        window.addEventListener('keydown', handleKeyDown);
+        if (!enabled) return;
+        window.addEventListener('keydown', handleKeyDown, capture);
         return () => {
-            window.removeEventListener('keydown', handleKeyDown);
+            window.removeEventListener('keydown', handleKeyDown, capture);
+            buffer.current = '';
         };
-    }, [handleKeyDown]);
+    }, [capture, enabled, handleKeyDown]);
 };
 
 export default useBarcodeScanner;
