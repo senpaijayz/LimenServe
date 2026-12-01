@@ -17,6 +17,13 @@ describe('scanner catalogue integration', () => {
         expect(getProductCatalog).toHaveBeenCalledWith(expect.objectContaining({ q: '6370A933HA', includeCategories: false }), { liveOnly: true });
         expect(result.sku).toBe('6370A933HA'); expect(result.quantity).toBe(4);
     });
+    it('finds an inventory part when a physical label includes a space and a legacy suffix', async () => {
+        getProductCatalog.mockImplementation(async ({ q }) => ({
+            products: q === '1582A483' ? [{ id: 'egr', sku: q, name: 'EGR Valve' }] : [],
+        }));
+        await expect(useDataStore.getState().findProduct('1582A483 0001', { throwOnError: true })).resolves.toMatchObject({ sku: '1582A483' });
+        expect(getProductCatalog.mock.calls.map(([parameters]) => parameters.q)).toEqual(['1582A4830001', '1582A483']);
+    });
     it('distinguishes lookup failure from no matching part without changing legacy callers', async () => {
         vi.spyOn(console, 'error').mockImplementation(() => {});
         getProductCatalog.mockRejectedValue(new Error('Network failed'));

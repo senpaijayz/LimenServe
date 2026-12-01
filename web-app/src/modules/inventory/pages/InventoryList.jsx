@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, Link } from 'react-router';
 import { motion as Motion } from 'framer-motion';
 import { Search, Plus, Grid, List, Package, AlertTriangle, Camera, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ClipboardList, Edit2, Crosshair, Box, FileSpreadsheet } from 'lucide-react';
@@ -20,14 +20,21 @@ import {
     updateCatalogProduct,
 } from '../../../services/catalogApi';
 import useProductCatalog from '../../../hooks/useProductCatalog';
+import useBarcodeScanner from '../../../hooks/useBarcodeScanner';
 import useDataStore from '../../../store/useDataStore';
-import { getPartNumberSearchSuggestions, getProductPartNumber, findProductByIdentifier } from '../../../utils/barcode';
+import { findProductByIdentifier, getBarcodeLookupCandidates, getPartNumberSearchSuggestions, getProductPartNumber } from '../../../utils/barcode';
+import { validateScan } from '../../../utils/scannerPolicy';
 import { isShelfObject, normalizeAisle } from '../../locator3d/data/locatorScene';
 import { assignProductLocation, removeProductLocation, loadStoreLayout } from '../../locator3d/services/locator3DApi';
 import { buildLocator3DUrl } from '../../locator3d/utils/locatorNavigation';
 import useInventorySummary from '../hooks/useInventorySummary';
 
 const PAGE_SIZE = 12;
+const inventorySearchId = 'inventory-part-search';
+const canCaptureInventoryScan = (event) => {
+    const target = event.target instanceof Element ? event.target : document.activeElement;
+    return target?.id === inventorySearchId || !target?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="dialog"]');
+};
 const INVENTORY_CATEGORY_OPTIONS = [
     'Brakes & Suspension',
     'Electrical & Lighting',
@@ -365,6 +372,7 @@ const InventoryList = () => {
     const { summary: catalogSummary, loading: summaryLoading, error: summaryError, refresh: refreshInventoryMeta } = useInventorySummary(user?.id ? `${user.id}:${user.role || ''}` : null);
     const [priceListError, setPriceListError] = useState('');
     const [searchQuery, setSearchQuery] = useState('');
+    const partLookup = useRef({ sequence: 0, timer: null });
     const [selectedCategory, setSelectedCategory] = useState('all');
     const [selectedStockFilter, setSelectedStockFilter] = useState('all');
     const [selectedSortBy, setSelectedSortBy] = useState('stock-desc');
@@ -565,10 +573,17 @@ const InventoryList = () => {
         })();
     }, [productOverrides, publishedStockroom, showError, stockroomLocationStatus]);
 
+    const cancelPartLookup = useCallback(() => {
+        window.clearTimeout(partLookup.current.timer);
+        partLookup.current.sequence += 1;
+    }, []);
+    useEffect(() => cancelPartLookup, [cancelPartLookup]);
+
     const handleSearchQueryChange = useCallback((value) => {
+        cancelPartLookup();
         setSearchQuery(value);
         setCurrentPage(1);
-    }, []);
+    }, [cancelPartLookup]);
 
     const handleCategoryChange = useCallback((value) => {
         setSelectedCategory(value);
@@ -702,28 +717,41 @@ const InventoryList = () => {
             setSavingProductDetails(false);
         }
     };
-    const lookupAndPreviewProduct = async (identifier, options) => {
+    const lookupInventoryPart = async (identifier, { preview = false, reportMissing = false } = {}) => {
         const trimmedIdentifier = String(identifier || '').trim();
-        if (!trimmedIdentifier) {
-            return;
+        if (!trimmedIdentifier) return;
+        cancelPartLookup();
+        const sequence = partLookup.current.sequence;
+        try {
+            // The shared POS/receiving lookup checks the full label before its legacy aliases.
+            const product = preview && findProductByIdentifier(visibleProducts, trimmedIdentifier)
+                || await findProduct(trimmedIdentifier, { throwOnError: true });
+            if (sequence !== partLookup.current.sequence) return;
+            if (product) {
+                handleSearchQueryChange(product.sku || getProductPartNumber(product) || trimmedIdentifier);
+                if (preview) openPreview(product);
+            } else if (reportMissing) {
+                showError(`No inventory item matched ${trimmedIdentifier}.`);
+            }
+        } catch {
+            if (sequence === partLookup.current.sequence && reportMissing) showError('Unable to look up the part. Check your connection and try again.');
         }
-
-        const visibleMatch = findProductByIdentifier(visibleProducts, trimmedIdentifier);
-
-        if (visibleMatch) {
-            openPreview(visibleMatch);
-            return visibleMatch;
-        }
-
-        const product = await findProduct(trimmedIdentifier, options);
-        if (product) {
-            openPreview(product);
-            return product;
-        }
-
-        showError(`No inventory item matched ${trimmedIdentifier}.`);
-        return null;
     };
+
+    const handleInventorySearchInput = (value) => {
+        handleSearchQueryChange(value);
+        const barcode = validateScan(value);
+        // Also support pasted labels or scanners without an Enter suffix. Don't
+        // run an exact lookup for ordinary part names or normal typed searches.
+        if (barcode && (getBarcodeLookupCandidates(barcode).length > 1 || /^\*.+\*$/.test(value.trim()))) {
+            partLookup.current.timer = window.setTimeout(() => void lookupInventoryPart(barcode), 180);
+        }
+    };
+
+    useBarcodeScanner((barcode) => {
+        handleSearchQueryChange(barcode);
+        return lookupInventoryPart(barcode, { reportMissing: true });
+    }, { enabled: !showCameraScanner && !selectedPreviewProduct && !editingProduct, capture: true, shouldCapture: canCaptureInventoryScan });
 
     return (
         <div className="space-y-6">
@@ -796,13 +824,16 @@ const InventoryList = () => {
                     <div className="relative flex-1">
                         <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-primary-400" />
                         <input
+                            id={inventorySearchId}
                             type="text"
+                            aria-label="Search inventory parts"
                             placeholder="Search part number, product, or scan barcode..."
                             value={searchQuery}
-                            onChange={(event) => handleSearchQueryChange(event.target.value)}
+                            onChange={(event) => handleInventorySearchInput(event.target.value)}
                             onKeyDown={(event) => {
-                                if (event.key === 'Enter') {
-                                    void lookupAndPreviewProduct(searchQuery);
+                                if (event.key === 'Enter' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+                                    event.preventDefault();
+                                    void lookupInventoryPart(searchQuery, { preview: true, reportMissing: true });
                                 }
                             }}
                             className="w-full pl-10 pr-4 py-2.5 bg-white border border-primary-200 rounded-xl text-primary-950 placeholder-primary-400 focus:outline-none focus:border-accent-blue focus:ring-2 focus:ring-accent-blue/10 shadow-sm text-sm"
@@ -833,7 +864,7 @@ const InventoryList = () => {
                     <Button
                         variant="secondary"
                         className="px-3 flex-shrink-0"
-                        onClick={() => setShowCameraScanner(true)}
+                        onClick={() => { cancelPartLookup(); setShowCameraScanner(true); }}
                         title="Scan Barcode with Camera"
                     >
                         <Camera className="w-4 h-4 text-primary-600" />
