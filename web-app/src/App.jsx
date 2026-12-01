@@ -21,6 +21,7 @@ const RecoveryEmailVerificationPage = lazy(() => import('./modules/auth/pages/Re
 const AccountSecurityPage = lazy(() => import('./modules/auth/pages/AccountSecurityPage'));
 const AdminDashboard = lazy(() => import('./modules/dashboard/pages/TaskDashboard'));
 const InventoryList = lazy(() => import('./modules/inventory/pages/InventoryList'));
+const PriceListManager = lazy(() => import('./modules/inventory/pages/PriceListManager'));
 const ReceiveStock = lazy(() => import('./modules/inventory/pages/ReceiveStock'));
 const CustomerSearch = lazy(() => import('./modules/customers/pages/CustomerSearch'));
 const CustomerWorkspace = lazy(() => import('./modules/customers/pages/CustomerWorkspace'));
@@ -127,6 +128,7 @@ function App() {
                   <Route path="/customers" element={renderRoute(CustomerSearch, <WorkspaceRouteFallback title="Loading customer search" />)} />
                   <Route path="/customers/:customerId" element={renderRoute(CustomerWorkspace, <WorkspaceRouteFallback title="Loading customer history" />)} />
                   <Route path="/inventory" element={renderRoute(InventoryList, <WorkspaceRouteFallback title="Loading inventory" />)} />
+                  <Route path="/inventory/pricelists" element={renderRoute(PriceListManager, <WorkspaceRouteFallback title="Loading pricelists" />)} />
                   <Route path="/inventory/receive" element={renderRoute(ReceiveStock, <WorkspaceRouteFallback title="Loading stock receiving" />)} />
                   <Route path="/inventory/replenishment/*" element={<Navigate to="/inventory" replace />} />
                   <Route path="/inventory/follow-ups/*" element={<Navigate to="/inventory" replace />} />

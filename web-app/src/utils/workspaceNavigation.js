@@ -25,6 +25,7 @@ const titles = [
   ...Object.entries({
     '/inventory': 'Inventory Management', '/quotation': 'Cost Estimation & Quotation',
     '/inventory/logs': 'Inventory History', '/inventory/orders': 'Supplier Orders',
+    '/inventory/pricelists': 'Update Pricelist',
     '/services/new': 'New Service Order', '/services/schedule': 'Workshop Schedule',
     '/reports': 'Reports & Analytics', '/reports/sales': 'Sales Report', '/reports/inventory': 'Inventory Report',
     '/settings/security': 'Account Security',

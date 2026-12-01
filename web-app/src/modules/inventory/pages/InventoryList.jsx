@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, Link } from 'react-router';
 import { motion as Motion } from 'framer-motion';
-import { Search, Plus, Grid, List, Package, AlertTriangle, Camera, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ClipboardList, Edit2, Crosshair, Box } from 'lucide-react';
+import { Search, Plus, Grid, List, Package, AlertTriangle, Camera, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, ClipboardList, Edit2, Crosshair, Box, FileSpreadsheet } from 'lucide-react';
 import Button from '../../../components/ui/Button';
 import Card from '../../../components/ui/Card';
 import { StockBadge } from '../../../components/ui/Badge';
@@ -12,7 +12,6 @@ import { formatCurrency, formatNumber } from '../../../utils/formatters';
 import { useToast } from '../../../components/ui/Toast';
 import CameraScannerModal from '../../../components/ui/CameraScannerModal';
 import { useAuth } from '../../../context/useAuth';
-import PriceListManager from '../components/PriceListManager';
 import ProductLabelPreviewModal from '../components/ProductLabelPreviewModal';
 import {
     getProductStockHistory,
@@ -886,10 +885,9 @@ const InventoryList = () => {
                 {/* Right actions */}
                 <div className="ml-auto flex max-w-full flex-wrap items-center gap-2">
                     {isAdmin && (
-                        <PriceListManager onUpdated={async () => {
-                            setRefreshKey((value) => value + 1);
-                            await refreshInventoryMeta().catch(() => {});
-                        }} />
+                        <Link to="/inventory/pricelists" className="btn btn-secondary">
+                            <FileSpreadsheet className="h-4 w-4" aria-hidden="true" /> Update Pricelist
+                        </Link>
                     )}
 
                     <div className="flex items-center border border-primary-200 rounded-xl bg-primary-50 p-1 gap-0.5">

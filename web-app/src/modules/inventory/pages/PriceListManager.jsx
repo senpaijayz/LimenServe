@@ -1,5 +1,6 @@
-import { useState } from 'react';
-import { Archive, CheckCircle2, Download, FileSpreadsheet, History, Pencil, RefreshCcw, Trash2, Upload } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router';
+import { Archive, ArrowLeft, CheckCircle2, Download, FileSpreadsheet, History, Pencil, RefreshCcw, Trash2 } from 'lucide-react';
 import Button from '../../../components/ui/Button';
 import Modal from '../../../components/ui/Modal';
 import Input from '../../../components/ui/Input';
@@ -87,12 +88,14 @@ function downloadCsv(filename, rows) {
     window.URL.revokeObjectURL(url);
 }
 
-const PriceListManager = ({ onUpdated }) => {
+const PriceListManager = () => {
     const { success, error } = useToast();
+    const [searchParams] = useSearchParams();
+    const showSaved = searchParams.get('tab') === 'saved';
     const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Manila' });
-    const [isOpen, setIsOpen] = useState(false);
-    const [effectiveFrom, setEffectiveFrom] = useState(today);
-    const [versionYear, setVersionYear] = useState(today.slice(0, 4));
+    const [effectiveFrom, setEffectiveFrom] = useState('');
+    const hasValidDate = /^\d{4}-\d{2}-\d{2}$/.test(effectiveFrom)
+        && effectiveFrom >= '2000-01-01' && effectiveFrom <= '2200-12-31';
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [isDownloading, setIsDownloading] = useState(false);
     const [isLoadingVersions, setIsLoadingVersions] = useState(false);
@@ -100,6 +103,7 @@ const PriceListManager = ({ onUpdated }) => {
     const [versions, setVersions] = useState([]);
     const [lastResult, setLastResult] = useState(null);
     const [selectedFile, setSelectedFile] = useState(null);
+    const workbookInput = useRef(null);
     const [uploadProgress, setUploadProgress] = useState(0);
     const [uploadPhase, setUploadPhase] = useState('');
     const [uploadAnalysis, setUploadAnalysis] = useState(null);
@@ -116,6 +120,7 @@ const PriceListManager = ({ onUpdated }) => {
     const [savingRevisionField, setSavingRevisionField] = useState('');
     const [archiveTarget, setArchiveTarget] = useState(null);
     const [deleteTarget, setDeleteTarget] = useState(null);
+    const isWorking = isSubmitting || Boolean(activatingVersionId || savingRevisionField);
 
     const selectedSheet = uploadAnalysis?.sheets?.find((sheet) => sheet.name === selection?.sheetName);
     const selectedPrice = selectedSheet?.priceColumns?.find((column) => column.index === Number(selection?.mapping?.price));
@@ -123,6 +128,11 @@ const PriceListManager = ({ onUpdated }) => {
     const needsMapping = selectedSheet?.status === 'mapping_required' || selection?.mapping?.sku < 0
         || selection?.mapping?.price < 0 || selectedPrice?.priceKind !== 'srp';
     const invalidatePreview = () => { setPreview(null); setUploadPhase(''); };
+    const changeEffectiveDate = (value) => {
+        if (value === effectiveFrom) return;
+        setEffectiveFrom(value);
+        invalidatePreview();
+    };
     const updateSelection = (patch) => {
         if (isSubmitting) return;
         if (patch.mapping && Object.prototype.hasOwnProperty.call(patch.mapping, 'price')) {
@@ -158,21 +168,7 @@ const PriceListManager = ({ onUpdated }) => {
     const priceChangeRows = lastResult?.priceChanges ?? [];
     const priceChangesTotalCount = lastResult?.priceChangesTotalCount ?? priceChangeRows.length;
 
-    const handleClose = () => {
-        if (isSubmitting || activatingVersionId) return;
-        setIsOpen(false);
-        setLastResult(null);
-        setSelectedFile(null);
-        setUploadProgress(0);
-        setUploadPhase('');
-        setUploadAnalysis(null);
-        setDuplicateUpload(null);
-        setSelection(null);
-        setPreview(null);
-        setActivationTarget(null);
-    };
-
-    const loadVersions = async () => {
+    const loadVersions = useCallback(async () => {
         setIsLoadingVersions(true);
         try {
             setVersions(await getRetailPriceListVersions());
@@ -181,12 +177,11 @@ const PriceListManager = ({ onUpdated }) => {
         } finally {
             setIsLoadingVersions(false);
         }
-    };
+    }, [error]);
 
-    const handleOpen = () => {
-        setIsOpen(true);
+    useEffect(() => {
         void loadVersions();
-    };
+    }, [loadVersions]);
 
     const handleDownloadTemplate = async () => {
         setIsDownloading(true);
@@ -209,7 +204,6 @@ const PriceListManager = ({ onUpdated }) => {
         setLastResult(result);
         success(describePricelistResult(result));
         void loadVersions();
-        onUpdated?.();
     };
 
     const handleActivate = async (version) => {
@@ -227,7 +221,6 @@ const PriceListManager = ({ onUpdated }) => {
                 success(`Price list ${version.versionYear} is now the default.`);
             }
             await loadVersions();
-            onUpdated?.();
             setActivationTarget(null);
         } catch (activateError) {
             error(activateError.message || 'The change could not be completed. Check Saved price lists before retrying.');
@@ -297,7 +290,15 @@ const PriceListManager = ({ onUpdated }) => {
         setDuplicateUpload(null);
         setSelection(null);
         invalidatePreview();
-        event.target.value = '';
+    };
+
+    const clearWorkbook = () => {
+        if (workbookInput.current) workbookInput.current.value = '';
+        setSelectedFile(null);
+        setUploadAnalysis(null);
+        setDuplicateUpload(null);
+        setSelection(null);
+        invalidatePreview();
     };
 
     const handleAnalyze = async (resumeUploadId = null) => {
@@ -305,6 +306,7 @@ const PriceListManager = ({ onUpdated }) => {
             error('Choose an Excel or CSV price list first.');
             return;
         }
+        if (!hasValidDate || isWorking) return;
 
         setIsSubmitting(true);
         setLastResult(null);
@@ -329,10 +331,6 @@ const PriceListManager = ({ onUpdated }) => {
             setUploadPhase('');
             setDuplicateUpload(null);
             setUploadAnalysis(result);
-            const suggestedDate = result.upload?.suggestedEffectiveDate || effectiveFrom;
-            const suggestedYear = suggestedDate.slice(0, 4) || versionYear;
-            setEffectiveFrom(suggestedDate);
-            setVersionYear(suggestedYear);
             const selectedName = result.recommendedSheetName
                 || (result.sheets?.length === 1 ? result.sheets[0].name : null);
             const nextSelection = selectedName ? buildSheetSelection(selectedName, result) : null;
@@ -343,7 +341,7 @@ const PriceListManager = ({ onUpdated }) => {
                     setUploadProgress(null);
                     setUploadPhase('Comparing part numbers and prices…');
                     const nextPreview = await previewRetailPriceListUpload(result.upload.id, {
-                        ...nextSelection, effectiveFrom: suggestedDate, versionYear: suggestedYear,
+                        ...nextSelection, effectiveFrom, versionYear: effectiveFrom.slice(0, 4),
                     });
                     setPreview(nextPreview);
                     setUploadPhase('');
@@ -364,12 +362,12 @@ const PriceListManager = ({ onUpdated }) => {
     };
 
     const handlePreview = async (nextSelection = selection) => {
-        if (isSubmitting || !nextSelection || !uploadAnalysis?.upload?.id) return;
+        if (isWorking || !hasValidDate || !nextSelection || !uploadAnalysis?.upload?.id) return;
         setIsSubmitting(true);
         setUploadProgress(null);
         setUploadPhase('Comparing part numbers and prices…');
         try {
-            const result = await previewRetailPriceListUpload(uploadAnalysis.upload.id, { ...nextSelection, effectiveFrom, versionYear });
+            const result = await previewRetailPriceListUpload(uploadAnalysis.upload.id, { ...nextSelection, effectiveFrom, versionYear: effectiveFrom.slice(0, 4) });
             setPreview(result);
             setUploadPhase('');
         } catch (previewError) {
@@ -380,18 +378,15 @@ const PriceListManager = ({ onUpdated }) => {
 
     const handleSubmit = async (event) => {
         event.preventDefault();
-        if (!preview?.canImport || !preview.previewToken || isSubmitting) return;
+        if (showSaved || !preview?.canImport || !preview.previewToken || !hasValidDate || isWorking) return;
         setIsSubmitting(true);
         setUploadProgress(null);
         setUploadPhase('Saving the draft in the background…');
         try {
             const result = await importRetailPriceListUpload(uploadAnalysis.upload.id, preview.previewToken);
             applyResult(result);
-            setUploadPhase('');
-            setPreview(null);
-            setSelection(null);
-            setUploadAnalysis(null);
-            setSelectedFile(null);
+            clearWorkbook();
+            setEffectiveFrom('');
         } catch (submitError) {
             if (submitError.code === 'PRICELIST_PREVIEW_STALE') setPreview(null);
             setUploadPhase(submitError.message || 'Unable to complete the update. Check Saved Price Lists before retrying.');
@@ -415,79 +410,62 @@ const PriceListManager = ({ onUpdated }) => {
     };
 
     return (
-        <>
-            <Button
-                variant="secondary"
-                leftIcon={<FileSpreadsheet className="w-4 h-4" />}
-                onClick={handleOpen}
-            >
-                Update Pricelist
-            </Button>
+        <div className="min-w-0 space-y-5">
+            <header className="flex flex-wrap items-end justify-between gap-4">
+                <div className="min-w-0">
+                    <Link to="/inventory" className="mb-3 inline-flex items-center gap-2 text-sm font-medium text-primary-700 hover:underline" aria-disabled={isWorking || undefined} onClick={(event) => { if (isWorking) event.preventDefault(); }}>
+                        <ArrowLeft className="h-4 w-4" aria-hidden="true" /> Back to Inventory
+                    </Link>
+                    <h1 className="text-2xl font-semibold text-primary-950 sm:text-3xl">Update Pricelist</h1>
+                    <p className="mt-1 text-sm text-primary-600">Compare a workbook and save a draft without changing your default prices.</p>
+                </div>
+                <Button type="button" variant="outline" leftIcon={<Download className="h-4 w-4" />} isLoading={isDownloading} onClick={handleDownloadTemplate}>
+                    Download Current List
+                </Button>
+            </header>
 
-            <Modal
-                isOpen={isOpen}
-                onClose={handleClose}
-                title="Update Pricelist"
-                size="xl"
-            >
+            <nav aria-label="Pricelist sections" className="flex flex-wrap gap-2 border-b border-primary-200 pb-3">
+                <Link to="/inventory/pricelists" aria-current={!showSaved ? 'page' : undefined} className={`btn ${!showSaved ? 'btn-primary' : 'btn-secondary'}`}>
+                    <FileSpreadsheet className="h-4 w-4" aria-hidden="true" /> Upload and compare
+                </Link>
+                <Link to="?tab=saved" aria-current={showSaved ? 'page' : undefined} className={`btn ${showSaved ? 'btn-primary' : 'btn-secondary'}`}>
+                    <History className="h-4 w-4" aria-hidden="true" /> Saved price lists
+                </Link>
+            </nav>
+
                 <form onSubmit={handleSubmit} className="space-y-5">
-                    <div className="rounded-2xl border border-primary-200 bg-primary-50 p-4">
-                        <p className="text-sm font-semibold text-primary-950">Upload, review, and update</p>
-                        <p className="mt-1 text-sm text-primary-600">
-                            LimenServe detects the customer price sheet, matches part numbers, and compares prices. Invalid rows are reported and skipped; existing prices and stock are preserved for those parts.
-                        </p>
-                    </div>
-
-                    <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
-                        <div className="flex flex-wrap gap-3">
-                            <Button
-                                type="button"
-                                variant="outline"
-                                leftIcon={<Download className="w-4 h-4" />}
-                                isLoading={isDownloading}
-                                onClick={handleDownloadTemplate}
-                            >
-                                Download Current List
-                            </Button>
-
-                            <label className="btn btn-outline cursor-pointer">
-                                <Upload className="w-4 h-4" />
-                                <span>{selectedFile ? 'Change Excel/CSV' : 'Choose Excel/CSV'}</span>
-                                <input
-                                    type="file"
-                                    accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv"
-                                    className="hidden"
-                                    disabled={isSubmitting}
-                                    onChange={handleFileChange}
-                                />
-                            </label>
-                        </div>
-                    </div>
-
+                    <div hidden={showSaved} className="space-y-5">
                     <div className="rounded-2xl border border-primary-200 bg-white p-4">
-                        <div className="flex flex-wrap items-center justify-between gap-3">
-                            <div>
-                                <p className="text-sm font-semibold text-primary-950">1. Upload new pricelist</p>
-                                <p className="mt-1 text-sm text-primary-500">Choose an Excel or CSV file. Each original is saved privately once, even if you rename it.</p>
+                        <h2 className="font-semibold text-primary-950">1. Workbook and effective date</h2>
+                        <p className="mt-1 text-sm text-primary-600">Choose the workbook and enter the date its prices take effect. LimenServe will use that date for the comparison.</p>
+                        <div className="mt-4 grid min-w-0 gap-4 sm:grid-cols-2">
+                            <div className="min-w-0">
+                                <label className="input-label" htmlFor="pricelist-workbook">Excel or CSV file</label>
+                                <input ref={workbookInput} id="pricelist-workbook" type="file" accept=".xlsx,.csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,text/csv" className="input w-full min-w-0 file:mr-2" disabled={isWorking} onChange={handleFileChange} aria-describedby={selectedFile ? 'pricelist-selected-file' : undefined} />
                             </div>
+                            <Input id="pricelist-effective-date" label="Effective date" type="date" value={effectiveFrom} min="2000-01-01" max="2200-12-31" disabled={isWorking} onChange={(event) => changeEffectiveDate(event.target.value)} required />
                         </div>
-                        {selectedFile ? (
+                        {selectedFile && (
                             <div className="mt-3 flex flex-col gap-3 rounded-xl bg-primary-50 p-4 sm:flex-row sm:items-center sm:justify-between">
-                                <div><p className="font-semibold text-primary-950">{selectedFile.name}</p><p className="mt-1 text-sm text-primary-500">{formatFileSize(selectedFile.size)}</p></div>
-                                <Button type="button" variant="ghost" size="sm" disabled={isSubmitting} onClick={() => { setSelectedFile(null); setUploadAnalysis(null); setDuplicateUpload(null); setSelection(null); setPreview(null); }}>Remove</Button>
+                                <div id="pricelist-selected-file" className="min-w-0"><p className="font-semibold text-primary-950 [overflow-wrap:anywhere]">{selectedFile.name}</p><p className="mt-1 text-sm text-primary-500">{formatFileSize(selectedFile.size)}</p></div>
+                                <Button type="button" variant="ghost" size="sm" disabled={isWorking} onClick={clearWorkbook}>Remove</Button>
                             </div>
-                        ) : (
-                            <p className="mt-2 text-sm text-primary-500">Select a pricelist to detect its customer price sheet and compare it with the active prices.</p>
+                        )}
+                        {uploadAnalysis?.upload?.suggestedEffectiveDate && uploadAnalysis.upload.suggestedEffectiveDate !== effectiveFrom && (
+                            <div className="mt-3 flex flex-wrap items-center gap-2 text-sm text-primary-700">
+                                <span>Detected date: <time dateTime={uploadAnalysis.upload.suggestedEffectiveDate}>{uploadAnalysis.upload.suggestedEffectiveDate}</time></span>
+                                <Button type="button" variant="outline" size="sm" disabled={isWorking} onClick={() => changeEffectiveDate(uploadAnalysis.upload.suggestedEffectiveDate)}>Use detected date</Button>
+                            </div>
                         )}
                         {duplicateUpload && (
                             <div role="status" className="mt-3 space-y-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950">
                                 <p>{duplicateUpload.message}</p>
                                 {duplicateUpload.resumeUploadId && (
-                                    <Button type="button" variant="outline" size="sm" isLoading={isSubmitting} onClick={() => void handleAnalyze(duplicateUpload.resumeUploadId)}>Continue saved upload</Button>
+                                    <Button type="button" variant="outline" size="sm" disabled={!hasValidDate || isWorking} isLoading={isSubmitting} onClick={() => void handleAnalyze(duplicateUpload.resumeUploadId)}>Continue saved upload</Button>
                                 )}
                             </div>
                         )}
-                        {selectedFile && !uploadAnalysis && !duplicateUpload && <Button type="button" className="mt-4" variant="primary" isLoading={isSubmitting} onClick={() => void handleAnalyze()}>Upload and compare</Button>}
+                        {!uploadAnalysis && !duplicateUpload && <Button type="button" className="mt-4" variant="primary" disabled={!selectedFile || !hasValidDate || isWorking} isLoading={isSubmitting} onClick={() => void handleAnalyze()}>Upload and compare</Button>}
                     </div>
 
                     {uploadAnalysis && (
@@ -547,10 +525,9 @@ const PriceListManager = ({ onUpdated }) => {
                                         </div>
                                     )}
                                     <div className="flex flex-wrap items-end gap-3">
-                                        <div className="w-full sm:max-w-xs"><label className="mb-1 block text-sm font-medium text-primary-800" htmlFor="pricelist-effective-date">Effective date</label><Input id="pricelist-effective-date" type="date" value={effectiveFrom} onChange={(event) => { setEffectiveFrom(event.target.value); setVersionYear(event.target.value.slice(0, 4)); invalidatePreview(); }} required /></div>
                                         <div className="w-full sm:max-w-xs"><label className="mb-1 block text-sm font-medium text-primary-800" htmlFor="pricelist-import-scope">Workbook contents</label><select id="pricelist-import-scope" value={selection.importMode} onChange={(event) => updateSelection({ importMode: event.target.value })} className="input w-full" aria-describedby="pricelist-import-scope-note"><option value="replace">Full pricelist</option><option value="overlay">Partial price update</option></select></div>
-                                        {!preview && <Button type="button" variant="primary" isLoading={isSubmitting} disabled={isSubmitting || selection.mapping?.sku < 0 || selection.mapping?.price < 0} onClick={() => void handlePreview()}>Review price changes</Button>}
-                                        {preview && <Button type="button" variant="outline" isLoading={isSubmitting} onClick={() => void handlePreview()}>Refresh comparison</Button>}
+                                        {!preview && <Button type="button" variant="primary" isLoading={isSubmitting} disabled={isWorking || !hasValidDate || selection.mapping?.sku < 0 || selection.mapping?.price < 0} onClick={() => void handlePreview()}>Review price changes</Button>}
+                                        {preview && <Button type="button" variant="outline" isLoading={isSubmitting} disabled={isWorking || !hasValidDate} onClick={() => void handlePreview()}>Refresh comparison</Button>}
                                     </div>
                                     <p id="pricelist-import-scope-note" className="text-xs text-primary-600">{selection.importMode === 'overlay' ? 'Keeps omitted parts and prices from the comparison revision.' : 'Only listed parts are available in this revision. Omitted parts remain in the catalog and other revisions.'}</p>
                                 </>
@@ -582,11 +559,15 @@ const PriceListManager = ({ onUpdated }) => {
                             {preview.counts?.zeroPrices > 0 && <label className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-950"><input type="checkbox" className="mt-1" checked={selection?.confirmZeroPrices === true} onChange={(event) => updateSelection({ confirmZeroPrices: event.target.checked })} /><span>{formatUploadCount(preview.counts.zeroPrices)} explicit zero price(s) found. Confirm only if ₱0.00 is intended for these parts.</span></label>}
                         </fieldset>
                     )}
+                    </div>
 
-                    <details className="rounded-2xl border border-primary-200 bg-white p-4">
-                        <summary className="cursor-pointer text-sm font-semibold text-primary-950"><History className="mr-2 inline h-4 w-4 text-accent-blue" />Saved price lists ({formatUploadCount(versions.length)})</summary>
-                        <div className="mt-3">
-                            <div className="flex justify-end">
+                    {showSaved && <section aria-labelledby="saved-pricelists-heading" className="rounded-2xl border border-primary-200 bg-white p-4 sm:p-5">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                            <div className="min-w-0">
+                                <h2 id="saved-pricelists-heading" className="font-semibold text-primary-950">Saved price lists ({formatUploadCount(versions.length)})</h2>
+                                <p className="mt-1 text-sm text-primary-600">Open original files, publish drafts, or choose which revision sets the default prices.</p>
+                            </div>
+                            <div className="flex flex-wrap gap-1">
                                 {versions.some((version) => version.status === 'archived') && (
                                     <Button type="button" variant="ghost" size="sm" onClick={() => setShowArchivedRevisions((show) => !show)}>
                                         {showArchivedRevisions ? 'Hide archived' : 'Show archived'}
@@ -594,32 +575,34 @@ const PriceListManager = ({ onUpdated }) => {
                                 )}
                                 <Button type="button" variant="ghost" size="sm" onClick={loadVersions} isLoading={isLoadingVersions}>Refresh</Button>
                             </div>
-                            {visibleVersions.length ? <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                                {visibleVersions.map((version) => <div key={version.id} className="rounded-xl border border-primary-100 bg-primary-50 p-3">
-                                    <div className="flex items-start justify-between gap-2">
+                        </div>
+                            {visibleVersions.length ? <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                                {visibleVersions.map((version) => <article key={version.id} className="flex min-w-0 flex-col justify-between gap-4 rounded-xl border border-primary-200 bg-primary-50 p-4">
+                                    <div>
+                                        <div className="mb-2 flex flex-wrap items-start gap-2">
+                                            <span className={`rounded-full px-2 py-1 text-xs font-semibold ${version.isActive ? 'bg-emerald-100 text-emerald-700' : version.status === 'draft' ? 'bg-amber-100 text-amber-700' : 'bg-primary-100 text-primary-700'}`}>
+                                                {version.isActive ? 'Default' : version.status === 'published' && version.effectiveFrom > today ? 'Scheduled' : `${version.status.charAt(0).toUpperCase()}${version.status.slice(1)}`}
+                                            </span>
+                                        </div>
                                         <div className="min-w-0">
-                                            <p className="break-words font-semibold text-primary-950">{version.displayName || `Price list ${version.versionYear} · revision ${version.revision ?? 1}`}</p>
+                                            <p className="font-semibold text-primary-950 [overflow-wrap:anywhere]">{version.displayName || `Price list ${version.versionYear} · revision ${version.revision ?? 1}`}</p>
                                             <p className="mt-1 text-xs text-primary-600">Revision {version.revision ?? 1} · {formatUploadCount(version.rowCount)} parts · effective {version.effectiveFrom}</p>
                                             {version.upload?.originalFilename && <p className="mt-1 break-all text-xs text-primary-500">File: {version.upload.originalFilename}</p>}
                                             {version.upload?.worksheet && <p className="mt-1 text-xs text-primary-500">Sheet: {version.upload.worksheet} · {version.upload.pricingCategory?.replaceAll('_', ' ')}</p>}
                                             {version.upload?.uploadedAt && <p className="mt-1 text-xs text-primary-500">Uploaded {new Date(version.upload.uploadedAt).toLocaleString('en-PH')}</p>}
                                         </div>
-                                        <span className={`shrink-0 rounded-full px-2 py-1 text-[10px] font-bold uppercase tracking-[0.12em] ${version.isActive ? 'bg-emerald-100 text-emerald-700' : version.status === 'draft' ? 'bg-amber-100 text-amber-700' : 'bg-primary-100 text-primary-700'}`}>
-                                            {version.isActive ? 'Default' : version.status === 'published' && version.effectiveFrom > today ? 'Scheduled' : `${version.status.charAt(0).toUpperCase()}${version.status.slice(1)}`}
-                                        </span>
                                     </div>
-                                    <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                                        <Button type="button" variant="outline" size="sm" className="w-full" onClick={() => { setRevisionTarget(version); setRevisionName(version.displayName || `Price list ${version.versionYear} · revision ${version.revision ?? 1}`); setRevisionDate(version.effectiveFrom || ''); }}><Pencil className="mr-1 h-4 w-4" />Edit name / date</Button>
-                                        {version.sourceFileAvailable && <Button type="button" variant="outline" size="sm" className="w-full" isLoading={downloadingVersionId === version.id} onClick={() => handleDownloadOriginal(version)}><Download className="mr-1 h-4 w-4" />Original file</Button>}
-                                        {!version.isActive && version.status !== 'draft' && version.effectiveFrom <= today && (!version.effectiveTo || version.effectiveTo >= today) && <Button type="button" variant="outline" size="sm" className="w-full" onClick={() => setActivationTarget(version)}>{version.status === 'archived' ? 'Restore as default' : 'Make default'}</Button>}
-                                        {!version.isActive && version.status === 'draft' && <Button type="button" variant="outline" size="sm" className="w-full" onClick={() => setActivationTarget(version)}>Publish draft</Button>}
-                                        {!version.isActive && version.status === 'published' && <Button type="button" variant="outline" size="sm" className="w-full" onClick={() => setArchiveTarget(version)}><Archive className="mr-1 h-4 w-4" />Archive revision</Button>}
-                                        {!version.isActive && version.status === 'draft' && <Button type="button" variant="outline" size="sm" className="w-full text-accent-danger" onClick={() => setDeleteTarget(version)}><Trash2 className="mr-1 h-4 w-4" />Delete draft</Button>}
+                                    <div className="flex flex-wrap gap-2">
+                                        <Button type="button" variant="outline" size="sm" disabled={isWorking} leftIcon={<Pencil className="h-4 w-4" />} onClick={() => { setRevisionTarget(version); setRevisionName(version.displayName || `Price list ${version.versionYear} · revision ${version.revision ?? 1}`); setRevisionDate(version.effectiveFrom || ''); }}>Edit name / date</Button>
+                                        {version.sourceFileAvailable && <Button type="button" variant="outline" size="sm" leftIcon={<Download className="h-4 w-4" />} isLoading={downloadingVersionId === version.id} onClick={() => handleDownloadOriginal(version)}>Original file</Button>}
+                                        {!version.isActive && version.status !== 'draft' && version.effectiveFrom <= today && (!version.effectiveTo || version.effectiveTo >= today) && <Button type="button" variant="outline" size="sm" disabled={isWorking} onClick={() => setActivationTarget(version)}>{version.status === 'archived' ? 'Restore as default' : 'Make default'}</Button>}
+                                        {!version.isActive && version.status === 'draft' && <Button type="button" variant="outline" size="sm" disabled={isWorking} onClick={() => setActivationTarget(version)}>Publish draft</Button>}
+                                        {!version.isActive && version.status === 'published' && <Button type="button" variant="outline" size="sm" disabled={isWorking} leftIcon={<Archive className="h-4 w-4" />} onClick={() => setArchiveTarget(version)}>Archive revision</Button>}
+                                        {!version.isActive && version.status === 'draft' && <Button type="button" variant="outline" size="sm" disabled={isWorking} className="text-accent-danger" leftIcon={<Trash2 className="h-4 w-4" />} onClick={() => setDeleteTarget(version)}>Delete draft</Button>}
                                     </div>
-                                </div>)}
-                            </div> : <p className="mt-2 text-sm text-primary-600">No revisions to show.</p>}
-                        </div>
-                    </details>
+                                </article>)}
+                            </div> : <p className="mt-4 text-sm text-primary-600" role="status">{isLoadingVersions ? 'Loading saved price lists…' : 'No revisions to show.'}</p>}
+                    </section>}
 
                     {isSubmitting && uploadPhase && (
                         <div className="rounded-2xl border border-accent-blue/20 bg-accent-blue/5 p-4" role="status" aria-live="polite">
@@ -639,7 +622,7 @@ const PriceListManager = ({ onUpdated }) => {
                                     <div className="h-full w-2/5 rounded-full bg-accent-blue/80 animate-pulse" />
                                 )}
                             </div>
-                            <p className="mt-2 text-xs text-primary-500">Keep this window open while the large price list is processed. The original file and revision history are retained; inventory quantities and completed transactions are not changed.</p>
+                            <p className="mt-2 text-xs text-primary-500">Keep this page open while the price list is processed. Inventory quantities and completed transactions are not changed.</p>
                         </div>
                     )}
 
@@ -649,7 +632,7 @@ const PriceListManager = ({ onUpdated }) => {
                         </div>
                     )}
 
-                    {lastResult && (
+                    {lastResult && !showSaved && (
                         <div className="overflow-hidden rounded-2xl border border-emerald-200 bg-white text-sm text-primary-700 shadow-sm">
                             <div className="flex flex-col gap-3 border-b border-emerald-100 bg-emerald-50 px-4 py-4 sm:flex-row sm:items-center sm:justify-between">
                                 <div className="flex items-start gap-3">
@@ -741,18 +724,15 @@ const PriceListManager = ({ onUpdated }) => {
                         </div>
                     )}
 
-                    <div className="flex gap-3 pt-2">
-                        <Button type="button" variant="secondary" fullWidth onClick={handleClose}>
-                            Close
-                        </Button>
-                        <Button type="submit" variant="primary" fullWidth isLoading={isSubmitting}
-                            disabled={!preview?.canImport || !uploadAnalysis?.upload?.id}
+                    {!showSaved && <div className="flex flex-wrap justify-end gap-3 pt-2">
+                        {lastResult?.versionId && <Link className="btn btn-secondary" to="?tab=saved">View saved price lists</Link>}
+                        <Button type="submit" variant="primary" isLoading={isSubmitting}
+                            disabled={!hasValidDate || !preview?.canImport || !uploadAnalysis?.upload?.id || isWorking}
                             leftIcon={<RefreshCcw className="w-4 h-4" />}>
                             Save draft
                         </Button>
-                    </div>
+                    </div>}
                 </form>
-            </Modal>
 
             <Modal isOpen={Boolean(activationTarget)} onClose={() => !activatingVersionId && setActivationTarget(null)} title={activationTarget?.status === 'draft' ? 'Publish this draft?' : 'Change the default pricelist?'} size="md">
                 {activationTarget && <div className="space-y-4">
@@ -798,7 +778,7 @@ const PriceListManager = ({ onUpdated }) => {
                     <div className="flex gap-3"><Button type="button" variant="secondary" fullWidth onClick={() => setDeleteTarget(null)} disabled={isSubmitting}>Keep draft</Button><Button type="button" variant="primary" fullWidth isLoading={isSubmitting} onClick={() => void handleDeleteDraft()}>Delete draft</Button></div>
                 </div>}
             </Modal>
-        </>
+        </div>
     );
 };
 
