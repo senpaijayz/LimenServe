@@ -21,8 +21,9 @@ import createSupplierOrderRouter from './supplierOrderRoutes.js';
 import { createCatalogSummaryReader } from '../services/catalogSummary.js';
 import { analyzePricelistWorkbook, inferPricelistEffectiveDate, parsePricelistNumber, previewPricelistWorksheet, readPricelistWorkbook } from '../services/pricelistWorkbook.js';
 import { createPricelistPreviewCache } from '../services/pricelistPreviewCache.js';
-import { getPricelistImportJob, startPricelistImportJob, startPricelistRestoreJob } from '../services/pricelistImportJobs.js';
+import { getPricelistImportJob, startPricelistImportJob, startPricelistPublicationJob, startPricelistRestoreJob } from '../services/pricelistImportJobs.js';
 import { disambiguateSourceLocations } from '../services/pricelistSourceLocations.js';
+import { canResumePricelistUpload, comparePricelistPrice, duplicatePricelistError, pricelistChangeStatus, saveUniquePricelistUpload, summarizePricelistChanges } from '../services/pricelistUploadDedup.js';
 
 const { CLASSIFIER_VERSION, classifyInventoryItem } = inventoryClassifier;
 
@@ -64,6 +65,7 @@ const PRICE_LIST_CHANGE_PREVIEW_LIMIT = 500;
 const PRICELIST_FILE_BUCKET = 'pricelist-files';
 const PRICELIST_FILE_MAX_BYTES = 20 * 1024 * 1024;
 const PRICELIST_PREVIEW_TOKEN_TTL_MS = 15 * 60 * 1000;
+const getPricelistBusinessDate = () => new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Manila' });
 const pricelistPreviewCache = createPricelistPreviewCache({ maxBytes: 24 * 1024 * 1024, maxEntries: 1 });
 const SERVICE_CATALOG_CACHE_TTL_MS = 30 * 60 * 1000;
 const VEHICLE_FITMENT_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
@@ -614,6 +616,40 @@ async function getPricelistUpload(uploadId) {
   return data;
 }
 
+async function findPriorPricelistUpload(checksum) {
+  const { data, error } = await supabaseAdmin.schema('catalog').from('pricelist_uploads')
+    .select('id, pricelist_version_id, import_status')
+    .eq('file_checksum', checksum)
+    .order('pricelist_version_id', { ascending: false, nullsFirst: false })
+    .order('uploaded_at', { ascending: false }).order('id')
+    .limit(1).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+function sendDuplicatePricelist(res, error) {
+  return res.set('Cache-Control', 'private, no-store').status(409).json({
+    error: error.message, code: error.code, resumeUploadId: error.resumeUploadId,
+  });
+}
+
+function describePricelistUpload(upload, workbook, analysis = analyzePricelistWorkbook(workbook)) {
+  return {
+    upload: {
+      id: upload.id,
+      originalFilename: upload.original_filename,
+      extension: upload.file_extension,
+      sizeBytes: Number(upload.file_size_bytes),
+      checksum: upload.file_checksum,
+      uploadedAt: upload.uploaded_at,
+      importStatus: upload.import_status,
+      suggestedEffectiveDate: upload.effective_date || inferPricelistEffectiveDate(upload.original_filename, workbook),
+    },
+    sheets: analysis.sheets,
+    recommendedSheetName: upload.selected_worksheet || analysis.recommendedSheetName,
+  };
+}
+
 async function getPreviouslyImportedPricelistResult(upload) {
   if (!upload?.pricelist_version_id) return null;
   const { data: version, error } = await supabaseAdmin.schema('catalog').from('pricelist_versions')
@@ -679,6 +715,12 @@ async function getActiveRetailPricelistVersion() {
   return data ?? null;
 }
 
+async function getPricelistComparisonBase(selection) {
+  return (await callRpc('get_retail_pricelist_comparison_base', {
+    p_year: selection.versionYear, p_effective_from: selection.effectiveFrom,
+  })) ?? null;
+}
+
 async function getPricelistVersionItems(versionId, expectedCount = null) {
   const pageSize = 1000;
   const concurrency = 2;
@@ -742,6 +784,7 @@ function mapVersionItemForDraft(item) {
     uom: item.uom,
     pcc: item.pcc,
     price: Number(item.price),
+    status: item.status,
     sourceSheet: item.source_sheet,
     sourceLineNumber: item.source_line_number,
     category: item.category,
@@ -790,9 +833,11 @@ async function buildPricelistUploadPreview({ upload, body }) {
     blockers.push('Only customer SRP selling prices can be imported into the active retail pricelist. DNP and unconfirmed price columns cannot be activated.');
   }
 
-  const activeVersion = await getActiveRetailPricelistVersion();
-  let oldRows = activeVersion?.id ? await getPricelistVersionItems(activeVersion.id, activeVersion.row_count) : [];
-  if (!activeVersion) {
+  const comparisonBase = await getPricelistComparisonBase(selection);
+  const sameTarget = comparisonBase?.version_year === selection.versionYear
+    && comparisonBase.effective_from === selection.effectiveFrom && comparisonBase.status !== 'archived';
+  let oldRows = comparisonBase?.id ? await getPricelistVersionItems(comparisonBase.id, comparisonBase.row_count) : [];
+  if (!comparisonBase) {
     const existing = await getCachedProductCatalog();
     oldRows = (existing ?? []).filter((item) => Number(item.price) > 0).map((item) => ({
       product_id: item.id,
@@ -815,17 +860,27 @@ async function buildPricelistUploadPreview({ upload, body }) {
   const existingProducts = await findPricelistProducts(selectedSkus);
   const existingProductSkus = new Set(existingProducts.map((product) => product.sku));
   const existingProductsBySku = new Map(existingProducts.map((product) => [product.sku, product]));
-  const nextBySku = selection.importMode === 'overlay' ? new Map(oldBySku) : new Map();
+  const overlay = selection.importMode === 'overlay';
+  const nextBySku = overlay ? new Map(oldBySku) : new Map();
+  const acceptedSkus = new Set();
   // Invalid or unresolved source rows never remove a prior price, even when
   // the administrator selected a complete replacement worksheet.
   for (const rejected of parsed.errors.filter((row) => row.severity !== 'warning' && row.sku)) {
     const sku = String(rejected.sku).normalize('NFKC').trim().toUpperCase();
     const previous = oldBySku.get(sku);
-    if (previous) nextBySku.set(sku, mapVersionItemForDraft(previous));
+    if (previous && (sameTarget || overlay)) nextBySku.set(sku, mapVersionItemForDraft(previous));
   }
   const selectedChanges = parsed.items.map((item) => {
     const previous = oldBySku.get(item.sku);
     const product = existingProductsBySku.get(item.sku);
+    const previousPrice = previous ? Number(previous.price) : null;
+    const newPrice = Number(item.price);
+    const status = pricelistChangeStatus({ exists: existingProductSkus.has(item.sku), previousPrice, newPrice });
+    if (overlay && status === 'unchanged') {
+      return {
+        sku: item.sku, name: previous.name, previousPrice, newPrice, ...comparePricelistPrice(previousPrice, newPrice), status,
+      };
+    }
     const classified = classifyPriceListItem({ ...item, category: item.category || product?.category, sourceCategory: item.sourceCategory || product?.source_category });
     const merged = {
       ...(previous ? mapVersionItemForDraft(previous) : {}),
@@ -841,35 +896,43 @@ async function buildPricelistUploadPreview({ upload, body }) {
       price: item.price,
     };
     nextBySku.set(item.sku, merged);
-    const previousPrice = previous ? Number(previous.price) : null;
-    const newPrice = Number(item.price);
+    acceptedSkus.add(item.sku);
     return {
       sku: item.sku,
       name: merged.name,
       previousPrice,
       newPrice,
-      difference: previousPrice === null ? null : Number((newPrice - previousPrice).toFixed(2)),
-      status: !existingProductSkus.has(item.sku) ? 'new_part' : previousPrice === null ? 'new_price' : previousPrice === newPrice ? 'unchanged' : 'changed',
+      ...comparePricelistPrice(previousPrice, newPrice),
+      status,
     };
   });
   const removedFromListCount = selection.importMode === 'replace'
     ? [...oldBySku.keys()].filter((sku) => !nextBySku.has(sku)).length
     : 0;
-  const classifiedDraftItems = [...nextBySku.values()].map((item) => classifyPriceListItem({
-    ...item,
-    model: item.model ?? item.model_name,
-    sourceCategory: item.sourceCategory ?? item.source_category ?? item.category,
-  }));
+  const { priceChanges, noPriceChanges } = summarizePricelistChanges(selectedChanges, selection.importMode, { sameTarget, omittedCount: removedFromListCount });
+  const canBuildDraft = parsed.items.length > 0 && blockers.length === 0 && !noPriceChanges;
+  const classifiedDraftItems = canBuildDraft ? [...nextBySku.values()].map((item) => {
+    // An overlay keeps inherited items exactly as stored instead of running
+    // current classifier rules over unchanged products on every upload.
+    if (overlay && !acceptedSkus.has(item.sku) && oldBySku.has(item.sku)) {
+      return mapVersionItemForDraft(oldBySku.get(item.sku));
+    }
+    return classifyPriceListItem({
+      ...item,
+      model: item.model ?? item.model_name,
+      sourceCategory: item.sourceCategory ?? item.source_category ?? item.category,
+    });
+  }) : [];
   const { items: draftItems, adjusted: adjustedSourceLocations } = disambiguateSourceLocations(
-    classifiedDraftItems, new Set(selectedSkus));
+    classifiedDraftItems, acceptedSkus);
   const warningRows = parsed.errors.filter((row) => row.severity === 'warning');
   const errors = parsed.errors.filter((row) => row.severity !== 'warning');
-  const canImport = parsed.items.length > 0 && blockers.length === 0 && draftItems.length > 0;
+  const canImport = canBuildDraft && draftItems.length > 0;
   const tokenPayload = {
     uploadId: upload.id,
     fileChecksum: upload.file_checksum,
     selection,
-    activeVersionId: activeVersion?.id ?? null,
+    comparisonBase,
   };
   const { error: updateError } = await supabaseAdmin.schema('catalog').from('pricelist_uploads').update({
     effective_date: selection.effectiveFrom,
@@ -879,7 +942,7 @@ async function buildPricelistUploadPreview({ upload, body }) {
     import_status: 'previewed',
     rejected_record_count: parsed.counts.invalidRows,
     updated_at: new Date().toISOString(),
-  }).eq('id', upload.id);
+  }).eq('id', upload.id).is('pricelist_version_id', null);
   if (updateError) throw updateError;
 
   return {
@@ -890,17 +953,29 @@ async function buildPricelistUploadPreview({ upload, body }) {
     worksheet: { name: sheetSummary.name, category: sheetSummary.category, rowCount: sheetSummary.rowCount, headerRow: parsed.selection.headerRow },
     selectedPrice: { label: parsed.selection.label, kind: parsed.selection.priceKind, vatStatus: parsed.selection.vatStatus, basis: parsed.selection.priceBasis, period: parsed.selection.period },
     importMode: selection.importMode,
-    activeVersion: activeVersion ? { id: activeVersion.id, versionYear: activeVersion.version_year, revision: activeVersion.revision, effectiveFrom: activeVersion.effective_from } : null,
-    counts: { ...parsed.counts, validRows: parsed.items.length, invalidRows: errors.length, warningRows: warningRows.length, existingProducts: parsed.items.filter((item) => existingProductSkus.has(item.sku)).length, newProducts: parsed.items.filter((item) => !existingProductSkus.has(item.sku)).length, changedPrices: selectedChanges.filter((item) => ['changed', 'new_price', 'new_part'].includes(item.status)).length, unchangedPrices: selectedChanges.filter((item) => item.status === 'unchanged').length, removedFromList: removedFromListCount, revisionRowCount: draftItems.length },
+    comparisonSource: comparisonBase ? { displayName: comparisonBase.display_name, versionYear: comparisonBase.version_year, revision: comparisonBase.revision, effectiveFrom: comparisonBase.effective_from, sameTarget } : null,
+    counts: {
+      ...parsed.counts, validRows: parsed.items.length, invalidRows: errors.length, warningRows: warningRows.length,
+      existingProducts: selectedChanges.filter((item) => item.status !== 'new_part').length,
+      newProducts: priceChanges.filter((item) => item.status === 'new_part').length,
+      changedExistingPrices: priceChanges.filter((item) => item.status !== 'new_part').length,
+      changedPrices: priceChanges.length,
+      unchangedPrices: selectedChanges.length - priceChanges.length,
+      priceIncreaseCount: priceChanges.filter((item) => item.difference > 0).length,
+      priceDecreaseCount: priceChanges.filter((item) => item.difference < 0).length,
+      newPriceEntries: sameTarget ? priceChanges.filter((item) => item.status === 'new_price' || item.status === 'new_part').length : draftItems.length,
+      removedFromList: removedFromListCount, revisionRowCount: draftItems.length,
+    },
     canImport,
+    noPriceChanges,
     blockers,
     duplicateGroups: parsed.duplicateGroups,
     warnings: [...parsed.warnings, ...warningRows.map((row) => `Excel row ${row.rowNumber} (${row.sku || 'no part number'}): ${row.reason}`),
       ...(adjustedSourceLocations ? [`${adjustedSourceLocations} retained part(s) shared a sheet row with the new workbook. Internal row references were made unique; no parts or prices were removed.`] : [])],
     errors,
     sample: parsed.items.slice(0, 12).map((item) => ({ sourceLineNumber: item.sourceLineNumber, sku: item.sku, name: item.name, price: item.price, sourcePrice: item.sourcePrice })),
-    priceChanges: selectedChanges.slice(0, 80),
-    priceChangesTotalCount: selectedChanges.length,
+    priceChanges: priceChanges.slice(0, 80),
+    priceChangesTotalCount: priceChanges.length,
     previewToken: createPricelistPreviewToken(tokenPayload),
     _draftItems: draftItems,
   };
@@ -3650,7 +3725,6 @@ router.delete('/prices/versions/:versionId', requireRole('admin'), async (req, r
 });
 
 router.post('/prices/uploads', requireRole('admin'), handlePriceListUpload, async (req, res, next) => {
-  let uploadedStoragePath = null;
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Choose a valid .xlsx or .csv pricelist.' });
@@ -3664,68 +3738,70 @@ router.post('/prices/uploads', requireRole('admin'), handlePriceListUpload, asyn
       return res.status(400).json({ error: 'Upload a non-empty pricelist up to 20 MB.' });
     }
 
-    const workbook = readPricelistWorkbook({ buffer: req.file.buffer, originalname: originalFilename });
-    const analysis = analyzePricelistWorkbook(workbook);
     const checksum = createHash('sha256').update(req.file.buffer).digest('hex');
     const uploadId = randomUUID();
-    const storagePath = `${new Date().getUTCFullYear()}/${uploadId}/${originalFilename.replace(/[^\p{L}\p{N}._() -]/gu, '_')}`;
     const contentType = extension === 'xlsx'
       ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
       : 'text/csv';
 
-    const { count: duplicateFileCount, error: duplicateLookupError } = await supabaseAdmin.schema('catalog').from('pricelist_uploads')
-      .select('id', { count: 'exact', head: true }).eq('file_checksum', checksum);
-    if (duplicateLookupError) throw duplicateLookupError;
-
-    const { error: storageError } = await supabaseAdmin.storage.from(PRICELIST_FILE_BUCKET).upload(storagePath, req.file.buffer, {
-      contentType,
-      upsert: false,
-      cacheControl: 'private, max-age=0',
-    });
-    if (storageError) throw storageError;
-    uploadedStoragePath = storagePath;
-
-    const { data: upload, error: metadataError } = await supabaseAdmin.schema('catalog').from('pricelist_uploads').insert({
-      id: uploadId,
-      original_filename: originalFilename,
-      storage_bucket: PRICELIST_FILE_BUCKET,
-      storage_path: storagePath,
-      file_extension: extension,
-      file_size_bytes: req.file.buffer.length,
-      file_checksum: checksum,
-      uploaded_by: req.user?.id ?? null,
-      import_status: 'analyzed',
-    }).select('id, original_filename, file_extension, file_size_bytes, file_checksum, uploaded_at, import_status').single();
-    if (metadataError) throw metadataError;
-    uploadedStoragePath = null;
-
-    res.status(201).json({
-      upload: {
-        id: upload.id,
-        originalFilename: upload.original_filename,
-        extension: upload.file_extension,
-        sizeBytes: Number(upload.file_size_bytes),
-        checksum: upload.file_checksum,
-        uploadedAt: upload.uploaded_at,
-        importStatus: upload.import_status,
-        duplicateDetected: Number(duplicateFileCount ?? 0) > 0,
-        suggestedEffectiveDate: inferPricelistEffectiveDate(originalFilename, workbook),
+    let analysis;
+    const { workbook, upload } = await saveUniquePricelistUpload({
+      checksum,
+      findByChecksum: findPriorPricelistUpload,
+      validate() {
+        const parsed = readPricelistWorkbook({ buffer: req.file.buffer, originalname: originalFilename });
+        analysis = analyzePricelistWorkbook(parsed);
+        return parsed;
       },
-      sheets: analysis.sheets,
-      recommendedSheetName: analysis.recommendedSheetName,
+      async putObject(storagePath) {
+        const { error } = await supabaseAdmin.storage.from(PRICELIST_FILE_BUCKET).upload(storagePath, req.file.buffer, {
+          contentType, upsert: false, cacheControl: 'private, max-age=0',
+        });
+        if (error) throw error;
+      },
+      async insertUpload(storagePath) {
+        const { data, error } = await supabaseAdmin.schema('catalog').from('pricelist_uploads').insert({
+          id: uploadId,
+          original_filename: originalFilename,
+          storage_bucket: PRICELIST_FILE_BUCKET,
+          storage_path: storagePath,
+          file_extension: extension,
+          file_size_bytes: req.file.buffer.length,
+          file_checksum: checksum,
+          uploaded_by: req.user?.id ?? null,
+          import_status: 'analyzed',
+        }).select('id, original_filename, file_extension, file_size_bytes, file_checksum, uploaded_at, import_status').single();
+        if (error) throw error;
+        return data;
+      },
     });
+    res.status(201).json(describePricelistUpload(upload, workbook, analysis));
   } catch (error) {
-    if (uploadedStoragePath) {
-      try { await supabaseAdmin.storage.from(PRICELIST_FILE_BUCKET).remove([uploadedStoragePath]); } catch (_cleanupError) { /* leave an unreferenced object for later audit */ }
-    }
     if (req.timedOut || res.headersSent) return;
+    if (error.code === 'PRICELIST_DUPLICATE_FILE') return sendDuplicatePricelist(res, error);
     next(error);
   }
+});
+
+router.get('/prices/uploads/:uploadId/resume', requireRole('admin'), async (req, res, next) => {
+  try {
+    const upload = await getPricelistUpload(req.params.uploadId);
+    const prior = await findPriorPricelistUpload(upload.file_checksum);
+    if (!canResumePricelistUpload(upload) || (prior?.pricelist_version_id && prior.id !== upload.id)) {
+      return sendDuplicatePricelist(res, duplicatePricelistError(prior?.pricelist_version_id ? prior : upload));
+    }
+    const { workbook } = await downloadPricelistUpload(upload);
+    res.set('Cache-Control', 'private, no-store').json(describePricelistUpload(upload, workbook));
+  } catch (error) { next(error); }
 });
 
 router.post('/prices/uploads/:uploadId/preview', requireRole('admin'), async (req, res, next) => {
   try {
     const upload = await getPricelistUpload(req.params.uploadId);
+    const prior = await findPriorPricelistUpload(upload.file_checksum);
+    if (upload.pricelist_version_id || prior?.pricelist_version_id) {
+      return sendDuplicatePricelist(res, duplicatePricelistError(prior?.pricelist_version_id ? prior : upload));
+    }
     const result = await previewPricelistUpload({ upload, body: req.body ?? {} });
     const tokenPayload = verifyPricelistPreviewToken(result.previewToken);
     if (tokenPayload) {
@@ -3755,7 +3831,16 @@ router.get('/prices/uploads/:uploadId/import-status', requireRole('admin'), asyn
   } catch (error) { next(error); }
 });
 
-router.post('/prices/uploads/:uploadId/import', requireRole('admin'), async (req, res, next) => {
+// An older frontend must refresh instead of assuming that an upload makes a
+// revision live. The new client also needs a distinct path: a backend that has
+// not rolled out yet would otherwise handle /import by changing live prices.
+router.post('/prices/uploads/:uploadId/import', requireRole('admin'), (_req, res) => {
+  res.set('Cache-Control', 'private, no-store').status(409).json({
+    code: 'PRICELIST_CLIENT_OUTDATED', error: 'Refresh Inventory to use the new pricelist draft workflow. No prices were changed.',
+  });
+});
+
+router.post('/prices/uploads/:uploadId/save-draft', requireRole('admin'), async (req, res, next) => {
   try {
     if (req.body?.confirm !== true) {
       return res.status(400).json({ error: 'Review the preview and confirm before saving a draft.' });
@@ -3765,6 +3850,10 @@ router.post('/prices/uploads/:uploadId/import', requireRole('admin'), async (req
       pricelistPreviewCache.deleteForUpload(upload.id);
       const previousResult = await getPreviouslyImportedPricelistResult(upload);
       if (previousResult) return res.status(200).json(previousResult);
+    }
+    const prior = await findPriorPricelistUpload(upload.file_checksum);
+    if (prior?.pricelist_version_id && prior.id !== upload.id) {
+      return sendDuplicatePricelist(res, duplicatePricelistError(prior));
     }
     const tokenPayload = verifyPricelistPreviewToken(req.body?.previewToken);
     if (!tokenPayload || tokenPayload.uploadId !== upload.id || tokenPayload.fileChecksum !== upload.file_checksum) {
@@ -3782,15 +3871,18 @@ router.post('/prices/uploads/:uploadId/import', requireRole('admin'), async (req
     }
     const runningJob = getPricelistImportJob(upload.id);
     if (runningJob?.state === 'running') return res.status(202).json({ state: 'running' });
-    const currentVersion = await getActiveRetailPricelistVersion();
-    if ((currentVersion?.id ?? null) !== (tokenPayload.activeVersionId ?? null)) {
+    const currentBase = await getPricelistComparisonBase(normalizedSelection);
+    if (!Object.hasOwn(tokenPayload, 'comparisonBase') || !isDeepStrictEqual(currentBase, tokenPayload.comparisonBase)) {
       pricelistPreviewCache.delete(req.body?.previewToken);
-      return res.status(409).json({ code: 'PRICELIST_PREVIEW_STALE', error: 'The active pricelist changed after preview. Refresh the preview before importing.' });
+      return res.status(409).json({ code: 'PRICELIST_PREVIEW_STALE', error: 'The comparison revision changed after preview. Refresh the comparison before importing.' });
     }
 
     let importPreview = pricelistPreviewCache.get({ uploadId: upload.id, previewToken: req.body.previewToken });
     if (!importPreview) {
       importPreview = await previewPricelistUpload({ upload, body: normalizedSelection });
+      if (!isDeepStrictEqual(verifyPricelistPreviewToken(importPreview.previewToken)?.comparisonBase, tokenPayload.comparisonBase)) {
+        return res.status(409).json({ code: 'PRICELIST_PREVIEW_STALE', error: 'The comparison revision changed. Refresh the comparison before importing.' });
+      }
       importPreview.previewToken = req.body.previewToken;
       pricelistPreviewCache.set({
         uploadId: upload.id,
@@ -3801,7 +3893,12 @@ router.post('/prices/uploads/:uploadId/import', requireRole('admin'), async (req
     }
     if (!importPreview.canImport || !Array.isArray(importPreview._draftItems) || importPreview._draftItems.length === 0) {
       pricelistPreviewCache.delete(req.body.previewToken);
-      return res.status(422).json({ error: 'No safe price records were found to update. The current active pricelist was not changed.', blockers: importPreview.blockers, errors: importPreview.errors });
+      return res.status(422).json({
+        error: importPreview.noPriceChanges
+          ? 'This workbook has no new or changed prices. No revision was created.'
+          : 'No safe price records were found to update. The current active pricelist was not changed.',
+        blockers: importPreview.blockers, errors: importPreview.errors,
+      });
     }
     // Keep only compact result metadata while PostgreSQL processes the import.
     // Holding the entire parsed workbook and draft in this closure needlessly
@@ -3817,15 +3914,17 @@ router.post('/prices/uploads/:uploadId/import', requireRole('admin'), async (req
       versionId: data?.versionId,
       versionYear: normalizedSelection.versionYear,
       effectiveFrom: normalizedSelection.effectiveFrom,
-      isActive: true,
-      activationPending: false,
-      message: 'The new revision is active. Invalid or conflicting rows were skipped; any previous prices for those parts were preserved.',
+      isActive: false,
+      message: 'Draft saved. Publish it from Saved price lists when ready. The current selling prices were not changed.',
       receivedCount: report.counts.totalRows,
       uniqueCount: report.counts.validRows,
-      updatedCount: report.counts.validRows,
+      updatedCount: Number(data?.priceRowsWritten ?? report.counts.changedPrices),
       newProductsCount: report.counts.newProducts,
       changedCount: report.counts.changedPrices,
       unchangedCount: report.counts.unchangedPrices,
+      priceIncreaseCount: report.counts.priceIncreaseCount,
+      priceDecreaseCount: report.counts.priceDecreaseCount,
+      newPriceEntries: report.counts.newPriceEntries,
       removedFromListCount: report.counts.removedFromList,
       skippedCount: report.counts.invalidRows,
       errors: report.errors,
@@ -3839,14 +3938,16 @@ router.post('/prices/uploads/:uploadId/import', requireRole('admin'), async (req
         upload.id, normalizedSelection.versionYear,
         normalizedSelection.effectiveFrom, normalizedSelection.sheetName,
         `${importPreview.selectedPrice.kind}_${importPreview.selectedPrice.vatStatus}`,
-        upload.file_checksum, tokenPayload.activeVersionId ?? null, req.user?.id ?? null,
+        upload.file_checksum, tokenPayload.comparisonBase, req.user?.id ?? null,
       ],
       makeResult,
       onPublished: () => {
         pricelistPreviewCache.deleteForUpload(upload.id);
-        invalidateProductCatalogCache();
       },
-      onError: annotatePriceListImportError,
+      onError(error) {
+        annotatePriceListImportError(error);
+        if (error.code === '23505' && error.message === 'This exact workbook is already linked to a saved revision.') error.publicMessage = error.message;
+      },
     });
     // A retry sees the running job above; it does not need a second full
     // in-memory copy of the workbook preview during the database operation.
@@ -3933,6 +4034,47 @@ router.get('/prices/versions/:versionId/items', requireRole('admin'), async (req
 
 const validRestoreRevisionId = (id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id);
 
+async function getRetailRevisionPublication(versionId) {
+  const { data, error } = await supabaseAdmin.schema('catalog').from('pricelist_versions')
+    .select('id,status,is_active').eq('price_type', 'retail').eq('id', versionId).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+router.get('/prices/versions/:versionId/publication-status', requireRole('admin'), async (req, res, next) => {
+  try {
+    const versionId = req.params.versionId.toLowerCase();
+    if (!validRestoreRevisionId(versionId)) return res.status(400).json({ error: 'Select a valid saved revision.' });
+    res.set('Cache-Control', 'private, no-store');
+    const job = getPricelistImportJob(`publish:${versionId}`);
+    if (job?.state === 'running') return res.json({ state: 'running' });
+    const version = await getRetailRevisionPublication(versionId);
+    if (version?.status === 'published') return res.json({ state: 'completed', result: { versionId, isActive: version.is_active } });
+    if (job?.state === 'failed') return res.json({ state: 'failed', error: job.message });
+    return res.json({ state: 'idle' });
+  } catch (error) { next(error); }
+});
+
+router.post('/prices/versions/:versionId/publish', requireRole('admin'), async (req, res, next) => {
+  try {
+    const versionId = req.params.versionId.toLowerCase();
+    if (!validRestoreRevisionId(versionId)) return res.status(400).json({ error: 'Select a valid saved revision.' });
+    const version = await getRetailRevisionPublication(versionId);
+    if (version?.status === 'published') return res.json({ state: 'completed', result: { versionId, isActive: version.is_active } });
+    if (version?.status !== 'draft') return res.status(409).json({ error: 'Select a saved draft to publish.' });
+    const job = startPricelistPublicationJob({
+      versionId,
+      actorId: req.user?.id ?? null,
+      onPublished: invalidateProductCatalogCache,
+      onError(error) {
+        annotatePriceListImportError(error);
+        if (['22023', '23514'].includes(error.code)) error.publicMessage = error.message;
+      },
+    });
+    return res.status(202).json({ state: job.state });
+  } catch (error) { next(error); }
+});
+
 router.get('/prices/versions/:versionId/activation-status', requireRole('admin'), async (req, res, next) => {
   try {
     const versionId = req.params.versionId.toLowerCase();
@@ -3971,7 +4113,7 @@ router.post('/prices/versions/:versionId/activate', requireRole('admin'), async 
 router.post('/prices/bulk-replace', requireRole('admin'), async (req, res, next) => {
   try {
     const items = normalizePriceListItems(req.body?.items, { confirmZeroPrices: req.body?.confirmZeroPrices === true });
-    const effectiveFrom = req.body?.effectiveFrom || new Date().toISOString().slice(0, 10);
+    const effectiveFrom = req.body?.effectiveFrom || getPricelistBusinessDate();
     const result = await replaceRetailPrices(items, effectiveFrom, {
       versionYear: req.body?.versionYear,
       activate: parsePriceListActivation(req.body?.activate, true),
@@ -3998,7 +4140,7 @@ router.post('/prices/bulk-replace-file', requireRole('admin'), handlePriceListUp
     }
 
     const items = parsePriceListUpload(req.file, { confirmZeroPrices: req.body?.confirmZeroPrices === true });
-    const effectiveFrom = req.body?.effectiveFrom || new Date().toISOString().slice(0, 10);
+    const effectiveFrom = req.body?.effectiveFrom || getPricelistBusinessDate();
     const result = await replaceRetailPrices(items, effectiveFrom, {
       versionYear: req.body?.versionYear,
       activate: parsePriceListActivation(req.body?.activate, true),
@@ -4029,6 +4171,12 @@ async function replaceRetailPrices(items, effectiveFrom, options = {}) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(effectiveFrom || ''))) {
     const error = new Error('Choose a valid effective date before applying the price list.');
     error.statusCode = 400;
+    throw error;
+  }
+
+  if (options.activate !== false && effectiveFrom > getPricelistBusinessDate()) {
+    const error = new Error('This pricelist is future-dated. Save it as a draft instead of changing the default.');
+    error.statusCode = 422;
     throw error;
   }
 

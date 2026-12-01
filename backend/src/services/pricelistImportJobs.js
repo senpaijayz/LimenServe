@@ -7,7 +7,15 @@ const MAX_JOB_AGE_MS = 30 * 60 * 1000;
 const BATCH_SIZE = 500;
 const BATCH_PAUSE_MS = 400;
 
-export async function publishPricelistInBatches(client, items, args, wait = pause) {
+export function publishPricelistInBatches(client, items, args, wait = pause) {
+  return writePricelistInBatches(client, items, args, wait, 'public.import_and_activate_pricelist_upload');
+}
+
+export function savePricelistDraftInBatches(client, items, args, wait = pause) {
+  return writePricelistInBatches(client, items, args, wait, 'public.save_reviewed_retail_pricelist_draft');
+}
+
+async function writePricelistInBatches(client, items, args, wait, writeFunction) {
   await client.query('begin');
   try {
     await client.query("set local statement_timeout = '10min'");
@@ -17,10 +25,9 @@ export async function publishPricelistInBatches(client, items, args, wait = paus
       await client.query('insert into pg_temp.limen_pricelist_batches values ($1, $2::jsonb)',
         [offset / BATCH_SIZE, JSON.stringify(items.slice(offset, offset + BATCH_SIZE))]);
     }
-    // Activate only after staging is complete. The existing function still
-    // checks the reviewed revision and takes its publication lock atomically.
+    // The function name is selected by these internal wrappers, never input.
     const { rows } = await client.query(`
-      select public.import_and_activate_pricelist_upload($1, (
+      select ${writeFunction}($1, (
         select jsonb_agg(item.value order by batch.batch_number, item.ordinality)
         from pg_temp.limen_pricelist_batches batch
         cross join lateral jsonb_array_elements(batch.items) with ordinality item
@@ -81,19 +88,28 @@ export function startPricelistImportJob(options) {
   const { uploadId, items, argumentsList, ...callbacks } = options;
   return startPricelistJob({
     key: uploadId,
-    run: (client) => publishPricelistInBatches(client, items, argumentsList),
+    run: (client) => savePricelistDraftInBatches(client, items, argumentsList),
     ...callbacks,
   });
 }
 
+export function startPricelistPublicationJob({ versionId, actorId, ...callbacks }) {
+  return startPricelistRevisionJob({ versionId, actorId, action: 'publish', ...callbacks });
+}
+
 export function startPricelistRestoreJob({ versionId, actorId, ...callbacks }) {
+  return startPricelistRevisionJob({ versionId, actorId, action: 'restore', ...callbacks });
+}
+
+function startPricelistRevisionJob({ versionId, actorId, action, ...callbacks }) {
+  const procedure = action === 'publish' ? 'public.publish_retail_pricelist_source' : 'public.set_reviewed_retail_pricelist_default';
   return startPricelistJob({
-    key: `restore:${versionId}`,
+    key: `${action}:${versionId}`,
     ...callbacks,
     async run(client) {
       await client.query("set statement_timeout = '10min'");
       const { rows } = await client.query(
-        'select public.activate_pricelist_version_audited($1::uuid,$2::uuid) as result',
+        `select ${procedure}($1::uuid,$2::uuid) as result`,
         [versionId, actorId],
       );
       return rows[0]?.result;
@@ -127,7 +143,7 @@ function startPricelistJob({ key, run, makeResult = (result) => result, onPublis
       console.error('pricelist.import.failed', { code: error.code || 'UNKNOWN', message: error.message });
       job.state = 'failed';
       job.message = error.code === '40001'
-        ? 'The active pricelist changed during this update. Refresh the comparison before retrying; your current prices were not changed.'
+        ? 'The comparison revision changed during this update. Refresh the comparison before retrying; your current prices were not changed.'
         : ['28P01', 'ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT'].includes(error.code)
           ? 'The secure database connection failed. Check SUPABASE_DB_URL in Render; the current pricelist was not changed.'
         : error.publicMessage || 'The pricelist could not be updated. The active prices were not changed. Review the saved lists before retrying.';

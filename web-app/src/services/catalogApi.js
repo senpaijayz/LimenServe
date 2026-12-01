@@ -807,14 +807,22 @@ export async function getRetailPriceListVersionItems(versionId, params = {}) {
   }
 }
 
-export async function activateRetailPriceListVersion(versionId) {
+export function publishRetailPriceListVersion(versionId) {
+  return waitForRetailPriceListAction(versionId, 'publish', 'publication-status', 'Publication');
+}
+
+export function activateRetailPriceListVersion(versionId) {
+  return waitForRetailPriceListAction(versionId, 'activate', 'activation-status', 'Default change');
+}
+
+async function waitForRetailPriceListAction(versionId, action, statusPath, label) {
   const path = `/catalog/prices/versions/${encodeURIComponent(versionId)}`;
   const temporary = (error) => !error?.response || [502, 503, 504].includes(error.response.status);
   const activationError = (message) => Object.assign(new Error(message), { isActivationStatus: true });
   try {
     let status;
     try {
-      ({ data: status } = await apiClient.post(`${path}/activate`, { background: true }));
+      ({ data: status } = await apiClient.post(`${path}/${action}`, { background: true }));
     } catch (error) {
       if (!temporary(error)) throw error;
     }
@@ -824,14 +832,14 @@ export async function activateRetailPriceListVersion(versionId) {
         clearProductCatalogCaches();
         return status.result ?? status;
       }
-      if (status?.state === 'failed') throw activationError(status.error || 'The revision could not be activated.');
+      if (status?.state === 'failed') throw activationError(status.error || `${label} failed.`);
       if (Date.now() - startedAt >= 12 * 60 * 1000
         || (status?.state === 'idle' && Date.now() - startedAt >= 30_000)) {
-        throw activationError('Activation could not be confirmed. Check the active revision in Saved price lists before retrying.');
+        throw activationError(`${label} could not be confirmed. Check Saved price lists before retrying.`);
       }
       await new Promise((resolve) => setTimeout(resolve, 5000));
       try {
-        ({ data: status } = await apiClient.get(`${path}/activation-status`, { timeout: 15_000 }));
+        ({ data: status } = await apiClient.get(`${path}/${statusPath}`, { timeout: 15_000 }));
       } catch (error) {
         if (!temporary(error)) throw error;
         status = null;
@@ -839,7 +847,7 @@ export async function activateRetailPriceListVersion(versionId) {
     }
   } catch (error) {
     if (error?.isActivationStatus) throw error;
-    extractApiError(error, 'Failed to activate the selected price list.');
+    extractApiError(error, `${label} failed.`);
   }
 }
 
@@ -895,7 +903,22 @@ export async function uploadRetailPriceList(file, onUploadProgress) {
     });
     return data;
   } catch (error) {
+    if (error.response?.data?.code === 'PRICELIST_DUPLICATE_FILE') {
+      const { error: message, code, resumeUploadId } = error.response.data;
+      throw Object.assign(new Error(message), { code, resumeUploadId });
+    }
     extractApiError(error, 'Unable to preserve and analyze this workbook. No live prices were changed.');
+  }
+}
+
+export async function resumeRetailPriceListUpload(uploadId) {
+  try {
+    const { data } = await apiClient.get(`/catalog/prices/uploads/${encodeURIComponent(uploadId)}/resume`, {
+      timeout: PRICE_LIST_UPLOAD_TIMEOUT_MS,
+    });
+    return data;
+  } catch (error) {
+    extractApiError(error, 'Unable to reopen the saved workbook. No live prices were changed.');
   }
 }
 
@@ -922,7 +945,7 @@ export async function importRetailPriceListUpload(uploadId, previewToken) {
     let data;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const response = await apiClient.post(`${path}/import`, {
+        const response = await apiClient.post(`${path}/save-draft`, {
           previewToken, confirm: true,
         }, { timeout: PRICE_LIST_UPLOAD_TIMEOUT_MS });
         data = response.data;
@@ -931,7 +954,7 @@ export async function importRetailPriceListUpload(uploadId, previewToken) {
         if (!isTemporaryNetworkError(error)) throw error;
         // The request may have reached the server before its response was lost.
         // Reconcile its state before retrying, so an interrupted connection
-        // never causes a second price activation.
+        // never saves a duplicate draft.
         for (let check = 0; check < 4; check++) {
           await new Promise((resolve) => setTimeout(resolve, 2500 * (check + 1)));
           try {

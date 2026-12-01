@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { getPricelistImportJob, publishPricelistInBatches, startPricelistImportJob, startPricelistRestoreJob } from './pricelistImportJobs.js';
+import { getPricelistImportJob, publishPricelistInBatches, startPricelistImportJob, startPricelistPublicationJob, startPricelistRestoreJob } from './pricelistImportJobs.js';
 
 test('restore uses the audited SQL path and shares the import concurrency guard', async (t) => {
   const config = {
@@ -31,9 +31,13 @@ test('restore uses the audited SQL path and shares the import concurrency guard'
   await first.done;
   assert.equal(first.state, 'completed');
   assert.equal(calls[0][0], "set statement_timeout = '10min'");
-  assert.match(calls[1][0], /activate_pricelist_version_audited/);
+  assert.match(calls[1][0], /set_reviewed_retail_pricelist_default/);
   assert.deepEqual(calls[1][1], ['revision', 'staff']);
   assert.equal(first.result.versionId, 'revision');
+  const published = startPricelistPublicationJob(options);
+  await published.done;
+  assert.equal(published.state, 'completed');
+  assert.match(calls.at(-1)[0], /publish_retail_pricelist_source/);
 });
 
 test('staging yields between batches and commits only after activation', async () => {
@@ -78,7 +82,7 @@ test('large import completes through one atomic direct database call', async () 
     connect: async () => calls.push('connect'),
     query: async (sql, values) => {
       calls.push([sql, values]);
-      return { rows: [{ result: { versionId: 'published-version' } }] };
+      return { rows: [{ result: { versionId: 'draft-version' } }] };
     },
     end: async () => calls.push('end'),
   };
@@ -91,11 +95,11 @@ test('large import completes through one atomic direct database call', async () 
     assert.equal(getPricelistImportJob('successful-upload').state, 'running');
     await job.done;
     assert.equal(job.state, 'completed');
-    assert.equal(job.result.versionId, 'published-version');
+    assert.equal(job.result.versionId, 'draft-version');
     assert.equal(clientOptions.ssl.rejectUnauthorized, true);
     assert.match(clientOptions.ssl.ca, /BEGIN CERTIFICATE/);
     assert.equal(calls[2][0], "set local statement_timeout = '10min'");
-    assert.match(calls[5][0], /import_and_activate_pricelist_upload/);
+    assert.match(calls[5][0], /save_reviewed_retail_pricelist_draft/);
     assert.deepEqual(calls[5][1], ['id']);
     assert.equal(calls.at(-1), 'end');
   } finally {

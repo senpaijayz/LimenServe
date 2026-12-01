@@ -6,6 +6,7 @@ import {
   previewPricelistWorksheet,
   readPricelistWorkbook,
 } from './pricelistWorkbook.js';
+import { pricelistChangeStatus, summarizePricelistChanges } from './pricelistUploadDedup.js';
 
 test('detects worksheet-specific headers and grouped current/new prices', () => {
   const workbook = {
@@ -26,6 +27,35 @@ test('detects worksheet-specific headers and grouped current/new prices', () => 
     ['current', 'exclusive'], ['new', 'inclusive'],
   ]);
   assert.equal(sheets[0].category, 'Customer pricelist');
+});
+
+test('selecting a different customer-price column changes the existing SKU rather than duplicating it', () => {
+  const workbook = { sheets: [{
+    name: 'Customer prices',
+    rows: [
+      { rowNumber: 1, cells: ['', '', 'CURRENT', 'NEW'] },
+      { rowNumber: 2, cells: ['PART_NUMBER', 'DESCRIPTION', 'SRP with VAT', 'SRP with VAT'] },
+      { rowNumber: 3, cells: ['ABC-1', 'Filter', '100', '120'] },
+      { rowNumber: 4, cells: ['ABC-2', 'Belt', '200', '200'] },
+    ], merges: [],
+  }] };
+  const [sheet] = analyzePricelistWorkbook(workbook).sheets;
+  const choose = (price) => previewPricelistWorksheet(workbook, {
+    sheetName: sheet.name, headerRow: sheet.headerRow, mapping: { ...sheet.mapping, price },
+    priceKind: 'srp', vatStatus: 'inclusive', confirmPriceType: true,
+  });
+  const compared = choose(2);
+  const updated = choose(3);
+  const existing = new Map(compared.items.map(({ sku, price }) => [sku, price]));
+  assert.deepEqual([...existing.entries()], [['ABC-1', 100], ['ABC-2', 200]]);
+  assert.equal(updated.canImport, true);
+  const changes = updated.items.map(({ sku, price }) => ({
+    sku, price, status: pricelistChangeStatus({ exists: existing.has(sku), previousPrice: existing.get(sku), newPrice: price }),
+  }));
+  assert.deepEqual(summarizePricelistChanges(changes, 'overlay'), {
+    priceChanges: [{ sku: 'ABC-1', price: 120, status: 'changed' }],
+    noPriceChanges: false,
+  });
 });
 
 test('keeps separate engine-oil price sheets identifiable as per-liter', () => {
