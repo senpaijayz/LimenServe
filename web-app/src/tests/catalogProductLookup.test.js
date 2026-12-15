@@ -29,11 +29,24 @@ vi.mock('../lib/inventoryClassifier', () => ({
   },
 }));
 
-import { getCatalogProductByPartNumber, getProductCatalog } from '../services/catalogApi';
+import { getCatalogProductByPartNumber, getProductCatalog, getFullProductCatalog } from '../services/catalogApi';
 
 describe('catalog product part-number lookup', () => {
   beforeEach(() => {
     apiClientMock.get.mockReset();
+  });
+
+  it('never substitutes sample stock for failed receiving or full inventory requests', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    try {
+      apiClientMock.get.mockRejectedValue(new Error('Network unavailable'));
+      await expect(getProductCatalog({ q: 'receive-test' })).rejects.toThrow();
+      await expect(getFullProductCatalog()).rejects.toThrow();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('does not load an older fallback catalogue for estimate requests when the network is unavailable', async () => {

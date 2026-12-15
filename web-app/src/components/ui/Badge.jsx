@@ -91,7 +91,7 @@ export const StatusBadge = ({ status }) => {
  *  🟡 Low Stock  (qty 1 – lowThreshold)
  *  🔴 Out of Stock (qty 0)
  */
-export const StockBadge = ({ quantity, lowThreshold = 10 }) => {
+export const StockBadge = ({ quantity, lowThreshold = 5 }) => {
     const qty = Number(quantity ?? 0);
 
     if (qty <= 0) {

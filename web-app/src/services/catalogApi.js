@@ -1,11 +1,8 @@
 import apiClient, { cachedApiGet, clearApiClientCache, extractApiError, INVENTORY_API_TIMEOUT_MS, PRICE_LIST_UPLOAD_TIMEOUT_MS } from './apiClient';
-import { ALL_VEHICLE_MODELS, products as fallbackProducts } from '../data/productData';
-import inventoryClassifier from '../lib/inventoryClassifier';
+import { ALL_VEHICLE_MODELS } from '../data/productData';
 import { queryClient } from '../lib/queryClient';
 import { createIdempotencyKey } from '../utils/idempotency';
 import { parseCatalogSummary } from '../modules/inventory/utils/catalogSummary';
-
-const { OPERATIONAL_CATEGORIES, classifyInventoryItem } = inventoryClassifier;
 
 const CURRENT_YEAR = new Date().getFullYear();
 const MODEL_YEAR_LOOKAHEAD = 1;
@@ -167,178 +164,6 @@ export function cleanVehicleModelLabel(modelName) {
     .trim();
 }
 
-let fallbackCatalogPromise = null;
-
-function normalizeFallbackProduct(product, index = 0) {
-  const sourceCategory = product.sourceCategory ?? product.source_category ?? null;
-  const runtimeClassification = classifyInventoryItem({
-    sku: product.sku,
-    name: product.name,
-    model_name: product.model,
-    category: product.category,
-    sourceCategory,
-    pcc: product.pcc,
-    metadata: {
-      ...(product.classification ? { classification: product.classification } : {}),
-      ...(product.pcc ? { pcc: product.pcc } : {}),
-      ...(sourceCategory ? { sourceCategory } : {}),
-    },
-  });
-
-  return {
-    ...product,
-    id: product.id ?? `${product.sku || 'fallback'}-${index + 1}`,
-    model: product.model ?? product.model_name ?? '',
-    category: runtimeClassification.category,
-    sourceCategory: runtimeClassification.sourceCategory ?? sourceCategory,
-    classification: product.classification ?? runtimeClassification.trace,
-  };
-}
-
-async function loadFallbackCatalogSource() {
-  if (!fallbackCatalogPromise) {
-    fallbackCatalogPromise = (async () => {
-      try {
-        const response = await fetch('/data/fullPricelist.json', { cache: 'force-cache' });
-        if (response.ok) {
-          const data = await response.json();
-          if (Array.isArray(data) && data.length > 0) {
-            return data.map(normalizeFallbackProduct);
-          }
-        }
-      } catch {
-        // Fall through to the curated embedded sample.
-      }
-
-      return fallbackProducts.map(normalizeFallbackProduct);
-    })();
-  }
-
-  return fallbackCatalogPromise;
-}
-
-function buildFallbackCategoryOptions(items, selectedCategory = 'all') {
-  const counts = OPERATIONAL_CATEGORIES.map((category) => {
-    const categoryCount = items.filter((product) => product.category === category).length;
-    return {
-      value: category.toLowerCase(),
-      label: category,
-      count: categoryCount,
-    };
-  }).filter((category) => category.count > 0 || category.value === selectedCategory);
-
-  return [
-    {
-      value: 'all',
-      label: 'All categories',
-      count: items.length,
-    },
-    ...counts,
-  ];
-}
-
-function sortFallbackProducts(items, sortBy) {
-  const sorted = [...items];
-
-  sorted.sort((left, right) => {
-    if (sortBy === 'stock-asc') {
-      return Number(left.stock ?? left.quantity ?? 0) - Number(right.stock ?? right.quantity ?? 0)
-        || String(left.name || '').localeCompare(String(right.name || ''));
-    }
-
-    if (sortBy === 'stock-desc') {
-      return Number(right.stock ?? right.quantity ?? 0) - Number(left.stock ?? left.quantity ?? 0)
-        || String(left.name || '').localeCompare(String(right.name || ''));
-    }
-
-    if (sortBy === 'price-asc') {
-      return Number(left.price ?? 0) - Number(right.price ?? 0);
-    }
-
-    if (sortBy === 'price-desc') {
-      return Number(right.price ?? 0) - Number(left.price ?? 0);
-    }
-
-    const leftName = String(left.name || '');
-    const rightName = String(right.name || '');
-    return sortBy === 'name-desc'
-      ? rightName.localeCompare(leftName)
-      : leftName.localeCompare(rightName);
-  });
-
-  return sorted;
-}
-
-function buildFallbackPagination(items, page = 1, pageSize = 12) {
-  const totalCount = items.length;
-  const totalPages = Math.max(1, Math.ceil(totalCount / pageSize));
-  const safePage = Math.min(Math.max(Number(page) || 1, 1), totalPages);
-  const startIndex = (safePage - 1) * pageSize;
-
-  return {
-    items: items.slice(startIndex, startIndex + pageSize),
-    pagination: {
-      page: safePage,
-      pageSize,
-      totalCount,
-      totalPages,
-    },
-  };
-}
-
-async function getFallbackCatalog(params = {}) {
-  const page = Number(params.page) || 1;
-  const pageSize = Number(params.pageSize) || 12;
-  const searchQuery = normalizeText(params.q);
-  const selectedCategory = normalizeText(params.category || 'all');
-  const selectedStockFilter = normalizeText(params.stockFilter || 'all');
-  const selectedVehicleModel = normalizeText(params.vehicleModel);
-  const selectedVehicleYear = normalizeText(params.vehicleYear);
-  const fallbackCatalog = await loadFallbackCatalogSource();
-
-  const filteredProducts = fallbackCatalog.filter((product) => {
-    const matchesSearch = !searchQuery || [
-      product.name,
-      product.sku,
-      product.model,
-      product.category,
-    ].some((field) => normalizeText(field).includes(searchQuery));
-
-    const matchesCategory = selectedCategory === 'all' || normalizeText(product.category) === selectedCategory;
-    const matchesVehicle = catalogProductMatchesVehicle(product, selectedVehicleModel, selectedVehicleYear);
-
-    const stock = Number(product.stock ?? product.quantity ?? 0);
-    const matchesStock = selectedStockFilter === 'all'
-      || (selectedStockFilter === 'available' && stock > 0)
-      || (selectedStockFilter === 'out' && stock <= 0)
-      || (selectedStockFilter === 'low' && stock > 0 && stock <= 5)
-      || (selectedStockFilter === 'medium' && stock >= 6 && stock <= 20)
-      || (selectedStockFilter === 'high' && stock > 20);
-
-    return matchesSearch && matchesCategory && matchesVehicle && matchesStock;
-  });
-
-  const sortedProducts = sortFallbackProducts(filteredProducts, params.sortBy);
-  const paginated = buildFallbackPagination(sortedProducts, page, pageSize);
-  const categorySource = fallbackCatalog.filter((product) => {
-    const matchesSearch = !searchQuery || [
-      product.name,
-      product.sku,
-      product.model,
-      product.category,
-    ].some((field) => normalizeText(field).includes(searchQuery));
-
-    const matchesVehicle = catalogProductMatchesVehicle(product, selectedVehicleModel, selectedVehicleYear);
-
-    return matchesSearch && matchesVehicle;
-  });
-
-  return {
-    products: paginated.items,
-    pagination: paginated.pagination,
-    categories: buildFallbackCategoryOptions(categorySource, selectedCategory),
-  };
-}
 
 function buildFallbackYearOptions(model) {
   const label = String(model || '').trim();
@@ -408,7 +233,7 @@ function getFallbackVehicleFitmentOptions(model = '') {
 
 
 
-export async function getProductCatalog(params = {}, { liveOnly = false } = {}) {
+export async function getProductCatalog(params = {}) {
   try {
     const cacheKey = buildRequestKey('catalog-products', params);
     return await withCachedRequest(cacheKey, CATALOG_CACHE_TTL_MS, async () => {
@@ -422,11 +247,6 @@ export async function getProductCatalog(params = {}, { liveOnly = false } = {}) 
       };
     });
   } catch (error) {
-    // Estimates and explicit scanner lookups must not substitute a bundled
-    // catalogue when the active one cannot be reached.
-    if (!liveOnly && isNetworkFailure(error) && params.source !== 'estimate') {
-      return getFallbackCatalog(params);
-    }
     extractApiError(error, 'Failed to load product catalog.');
   }
 }
@@ -461,9 +281,6 @@ export async function getFullProductCatalog() {
       return data.products ?? [];
     });
   } catch (error) {
-    if (isNetworkFailure(error)) {
-      return loadFallbackCatalogSource();
-    }
     extractApiError(error, 'Failed to load full product catalog.');
   }
 }

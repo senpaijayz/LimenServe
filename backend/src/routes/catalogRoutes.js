@@ -1033,7 +1033,9 @@ function parseStockLevel(value) {
   return Number(quantity.toFixed(2));
 }
 
-function getStatusForStockLevel(stock) {
+function getStatusForStockLevel(stock, existingStatus) {
+  if (existingStatus === 'discontinued') return existingStatus;
+
   const quantity = Number(stock ?? 0);
 
   if (quantity <= 0) {
@@ -1123,11 +1125,7 @@ function mapCatalogRow(row) {
     physicalStock,
     reservedStock,
     availableStock,
-    status: availableStock <= 0
-      ? 'out_of_stock'
-      : availableStock <= 5
-        ? 'low_stock'
-        : row.status,
+    status: getStatusForStockLevel(availableStock, row.status),
     uom: row.uom,
     brand: row.brand,
     createdAt: row.created_at ?? row.createdAt ?? row.date_added ?? row.dateAdded ?? row.metadata?.createdAt ?? null,
@@ -1394,11 +1392,7 @@ async function enrichCatalogProducts(products = []) {
     product.reservedStock = 0;
     product.availableStock = availableStock;
     product.stock = availableStock;
-    product.status = availableStock <= 0
-      ? 'out_of_stock'
-      : availableStock <= 5
-        ? 'low_stock'
-        : product.status;
+    product.status = getStatusForStockLevel(availableStock, product.status);
     product.location = balance.location ?? product.location ?? {};
   });
 
@@ -1545,6 +1539,8 @@ async function enrichPricelistCatalogProducts(products = []) {
   return products.map((product) => {
     const catalogProduct = productBySku.get(product.sku) ?? null;
     const balance = catalogProduct?.id ? balanceByProductId.get(catalogProduct.id) : null;
+    const physicalStock = Number(balance?.on_hand ?? product.physicalStock ?? product.stock ?? 0);
+    const availableStock = Math.max(physicalStock, 0);
 
     return {
       ...product,
@@ -1552,11 +1548,11 @@ async function enrichPricelistCatalogProducts(products = []) {
       quoteEligible: catalogProduct?.is_active === true,
       brand: catalogProduct?.brand || product.brand,
       uom: product.uom || catalogProduct?.uom || 'PC',
-      status: product.status || catalogProduct?.status || 'out_of_stock',
-      stock: Math.max(Number(balance?.on_hand ?? product.physicalStock ?? product.stock ?? 0), 0),
-      physicalStock: Number(balance?.on_hand ?? product.physicalStock ?? product.stock ?? 0),
+      status: getStatusForStockLevel(availableStock, catalogProduct?.status ?? product.status),
+      stock: availableStock,
+      physicalStock,
       reservedStock: 0,
-      availableStock: Math.max(Number(balance?.on_hand ?? product.physicalStock ?? product.stock ?? 0), 0),
+      availableStock,
       createdAt: catalogProduct?.created_at ?? product.createdAt ?? null,
       dateAdded: product.dateAdded ?? catalogProduct?.created_at ?? null,
       location: balance?.location ?? product.location ?? {},

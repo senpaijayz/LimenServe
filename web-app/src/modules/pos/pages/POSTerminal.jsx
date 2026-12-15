@@ -25,6 +25,7 @@ import usePosPosting from '../hooks/usePosPosting';
 import usePosWorkshopIntake, { isWorkshopLabor } from '../hooks/usePosWorkshopIntake';
 import PosRequestRecovery from '../components/PosRequestRecovery';
 import UnpaidPosOrders from '../components/UnpaidPosOrders';
+import ReceiptReturn from '../components/ReceiptReturn';
 import SaleReceiptPreview from '../components/SaleReceiptPreview.jsx';
 import InvoicePrintButton from '../components/InvoicePrintButton';
 import InvoiceDetailsFields from '../components/InvoiceDetailsFields';
@@ -106,6 +107,7 @@ const POSTerminalWorkspace = ({owner}) => {
         requestAnimationFrame(()=>{(cart?cartPaneRef:productPaneRef).current?.focus();});
     };
     const [showServiceModal, setShowServiceModal] = useState(false);
+    const [returnOpen, setReturnOpen] = useState(false);
     const [showSuccessModal, setShowSuccessModal] = useState(false);
     const [showCameraScanner, setShowCameraScanner] = useState(false);
     const [largeBarcodeProduct, setLargeBarcodeProduct] = useState(null);
@@ -198,7 +200,7 @@ const POSTerminalWorkspace = ({owner}) => {
         return handleBarcodeScanned(barcode).catch(() => {
             showScanError('Unable to look up the scanned part. Check your connection and try again.');
         });
-    });
+    }, { enabled: !returnOpen });
 
     // Handle camera scanning
     const handleBarcodeScanned = async (barcode) => {
@@ -384,7 +386,13 @@ const POSTerminalWorkspace = ({owner}) => {
                     <Button variant="secondary" isDisabled={cartLocked || items.length>0} onClick={()=>{try{if(recoverLegacyCart())success('Older items recovered to your cart. Prices and stock will be checked before checkout.');}catch{showScanError('This device could not save the recovered cart. The original copy is unchanged.');}}}>Recover to my empty cart</Button>
                     {items.length>0&&<p className="mt-2">Your current cart must be empty before recovery.</p>}
                 </details>}
-                <div className="mb-3 shrink-0"><UnpaidPosOrders refreshKey={unpaidRefresh} onPay={payload=>posting.submit('settlement',payload)} /></div>
+                <div className="mb-3 flex shrink-0 flex-wrap items-start gap-2">
+                    <div className="min-w-0 flex-1 basis-64"><UnpaidPosOrders refreshKey={unpaidRefresh} onPay={payload=>posting.submit('settlement',payload)} /></div>
+                    <Button variant="secondary" isDisabled={cartLocked || checkingStock} onClick={() => setReturnOpen(true)}>
+                        Return items
+                    </Button>
+                </div>
+                {returnOpen && <ReceiptReturn onClose={() => setReturnOpen(false)} onSaved={() => setUnpaidRefresh(v => v + 1)} />}
                 {posting.error && !posting.pending && <p role="alert" className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">{posting.error}</p>}
                 <PosCatalogToolbar search={searchQuery} onSearch={setSearchQuery} sort={sortBy} onSort={value=>{setSortBy(value);setCurrentPage(1);}} stock={stockFilter} onStock={value=>{setStockFilter(value);setCurrentPage(1);}} onScan={()=>setShowCameraScanner(true)} onService={()=>{if(!cartLocked && !checkingStock)setShowServiceModal(true);}} />
                 {(workshop.pending || workshop.error || hasWorkshopLabor) && !showServiceModal && <div className="my-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
