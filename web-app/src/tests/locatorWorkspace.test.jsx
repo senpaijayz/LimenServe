@@ -126,11 +126,16 @@ describe('Stockroom workspace workflows', () => {
         expect(stairMarker.compareDocumentPosition(shelfMarker) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
         fireEvent.keyDown(screen.getByRole('button', { name: 'Aisle B 4-Layer Shelf' }), { key: 'Enter' });
         const dialog = screen.getByRole('dialog');
-        fireEvent.change(within(dialog).getByLabelText('Product'), { target: { value: 'OF-1' } });
-        fireEvent.click(within(dialog).getByText('Oil Filter').closest('button'));
-        expect(within(dialog).getByLabelText('Layer').value).toBe('2');
-        expect(within(dialog).getByLabelText('Bin').value).toBe('4');
-        fireEvent.change(within(dialog).getByLabelText('Bin'), { target: { value: '3' } });
+        fireEvent.change(within(dialog).getByPlaceholderText('Search by part number or name'), { target: { value: 'OF-1' } });
+        fireEvent.click(within(dialog).getByRole('button', { name: /^OF-1.*Oil Filter/ }));
+        expect(within(dialog).getByRole('button', { name: 'Layer 2', pressed: true })).toBeTruthy();
+        expect(within(dialog).getByRole('button', { name: 'Bin 4', pressed: true })).toBeTruthy();
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Bin 3' }));
+        assignProductLocation.mockRejectedValueOnce(new Error('Location not saved. Check connection.'));
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Save location' }));
+        await screen.findByText('Location not saved. Check connection.');
+        expect(useLocator3DStore.getState().productLocations[0]).toMatchObject({ layerNumber: 2, binNumber: 4 });
+        expect(within(dialog).getByRole('button', { name: 'Bin 3', pressed: true })).toBeTruthy();
         fireEvent.click(within(dialog).getByRole('button', { name: 'Save location' }));
         await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
         fireEvent.click(screen.getByRole('button', { name: 'Design Mode' }));
@@ -139,12 +144,46 @@ describe('Stockroom workspace workflows', () => {
         expect(useLocator3DStore.getState().productLocations[0]).toMatchObject({ layerNumber: 2, binNumber: 3 });
         expect(saveStoreLayout).not.toHaveBeenCalled();
     });
+    it('blocks full layers and clears an unsaved location when changing the chosen product', async () => {
+        const locations = Array.from({ length: 5 }, (_, i) => ({
+            productId: 'occupied-' + i, sku: 'USED-' + i, shelfObjectId: 'shelf-4-a',
+            floor: 1, aisle: 'B', shelfNumber: 2, layerNumber: 1, binNumber: i + 1,
+        }));
+        loadStoreLayout.mockResolvedValueOnce({
+            id: 'layout-1', revision: 4, status: 'published', layoutName: 'Workshop',
+            layoutData: { objects: LOCATOR_SCENE_OBJECTS }, locations,
+        });
+        mount(); await loaded();
+        fireEvent.click(screen.getByRole('button', { name: 'Top-down 2D floor view' }));
+        fireEvent.keyDown(screen.getByRole('button', { name: 'Aisle B 4-Layer Shelf' }), { key: 'Enter' });
+        const dialog = within(screen.getByRole('dialog'));
+        const search = () => dialog.getByPlaceholderText('Search by part number or name');
+        const button = (name) => dialog.getByRole('button', { name });
+        expect(dialog.queryByRole('button', { name: 'Layer 1' })).toBeNull();
+        fireEvent.change(search(), { target: { value: 'OF-1' } });
+        fireEvent.click(button(/OF-1.*Oil Filter/));
+        expect(button('Layer 1').disabled).toBe(true);
+        fireEvent.click(button('Layer 1'));
+        expect(useLocator3DStore.getState().assignmentPreview).toBeNull();
+        fireEvent.click(button('Layer 2'));
+        expect(button('Save location').disabled).toBe(true);
+        fireEvent.click(button('Bin 3'));
+        expect(useLocator3DStore.getState().assignmentPreview).toMatchObject({
+            shelfObjectId: 'shelf-4-a', layerNumber: 2, binNumber: 3, productId: 'part-1',
+        });
+        expect(button('Save location').disabled).toBe(false);
+        fireEvent.click(button('Change product'));
+        expect(search()).toBeTruthy();
+        expect(useLocator3DStore.getState().assignmentPreview).toBeNull();
+        expect(assignProductLocation).not.toHaveBeenCalled();
+    });
     it('removes a selected shelf assignment without deleting its product', async () => {
         removeProductLocation.mockResolvedValue({ id: 'layout-1', revision: 5, status: 'published', layoutName: 'Workshop', layoutData: { objects: LOCATOR_SCENE_OBJECTS }, locations: [] });
         mount(); await loaded();
         fireEvent.click(screen.getByRole('button', { name: 'Top-down 2D floor view' }));
         fireEvent.keyDown(screen.getByRole('button', { name: 'Aisle B 4-Layer Shelf' }), { key: 'Enter' });
         const dialog = screen.getByRole('dialog');
+        fireEvent.click(within(dialog).getByText(/Current shelf map/i));
         fireEvent.click(within(dialog).getByRole('button', { name: 'Remove OF-1 (Oil Filter) from shelf' }));
         fireEvent.click(within(dialog).getByRole('button', { name: 'Remove' }));
         await waitFor(() => expect(removeProductLocation).toHaveBeenCalledWith('part-1', { layoutId: 'layout-1', expectedRevision: 4 }));
@@ -159,14 +198,16 @@ describe('Stockroom workspace workflows', () => {
         fireEvent.click(screen.getByRole('button', { name: 'Top-down 2D floor view' }));
         fireEvent.keyDown(screen.getByRole('button', { name: 'Aisle B 4-Layer Shelf' }), { key: 'Enter' });
         const dialog = screen.getByRole('dialog');
-        fireEvent.change(within(dialog).getByLabelText('Product'), { target: { value: 'OF-1' } });
+        fireEvent.change(within(dialog).getByPlaceholderText('Search by part number or name'), { target: { value: 'OF-1' } });
         fireEvent.click(within(dialog).getByRole('button', { name: /OF-1.*Oil Filter/ }));
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Layer 1' }));
+        fireEvent.click(within(dialog).getByRole('button', { name: 'Bin 1' }));
         const save = within(dialog).getByRole('button', { name: 'Save location' });
         fireEvent.click(save); fireEvent.click(save);
         fireEvent.keyDown(window, { key: 's', ctrlKey: true });
         expect(assignProductLocation).toHaveBeenCalledOnce();
         expect(saveStoreLayout).not.toHaveBeenCalled();
-        expect(within(dialog).getByLabelText('Bin').disabled).toBe(true);
+        expect(within(dialog).getByRole('button', { name: 'Bin 1' }).disabled).toBe(true);
         expect(within(dialog).getByRole('button', { name: 'Cancel' }).disabled).toBe(true);
         await act(async () => finish());
         await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());

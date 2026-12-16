@@ -1,4 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render as renderWithProviders, screen } from '@testing-library/react';
+import { ThemeProvider } from '../context/ThemeContext';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetLocator3DStore, useLocator3DStore } from '../modules/locator3d/store/useLocator3DStore';
 
@@ -38,6 +39,8 @@ vi.mock('@react-three/postprocessing', () => ({
 }));
 
 import Locator3DScene, { Locator2DFallback } from '../modules/locator3d/components/Locator3DScene';
+
+const render = (ui) => renderWithProviders(ui, { wrapper: ThemeProvider });
 
 describe('Locator3DScene selection', () => {
     beforeEach(() => {

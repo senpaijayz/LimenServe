@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { describe, expect, it, vi } from 'vitest';
 import { ToastProvider } from '../components/ui/Toast';
@@ -71,11 +71,14 @@ describe('3D Locator admin integration', () => {
 
         fireEvent.click(screen.getByRole('button', { name: 'Assign Part' }));
         await act(async () => {});
-        fireEvent.change(screen.getByLabelText('Bin'), { target: { value: '4' } });
-        fireEvent.click(screen.getByRole('button', { name: 'Save location' }));
+        const assignment = within(screen.getByRole('dialog'));
+        fireEvent.click(assignment.getByRole('button', { name: 'Layer 1' }));
+        fireEvent.click(assignment.getByRole('button', { name: 'Bin 4' }));
+        fireEvent.click(assignment.getByRole('button', { name: 'Save location' }));
 
         await waitFor(() => expect(assignProductLocation).toHaveBeenCalledWith(expect.objectContaining({
             aisle: 'B',
+            layerNumber: 1,
             binNumber: 4,
             productId: 'product-1',
             shelfNumber: 2,

@@ -1122,21 +1122,32 @@ function ShelfInspectorForm({ onLayerSelect, onOpenAssignment, productLocations,
 function ProductAssignmentModal({ canAssign = false, layoutContext, mutationLock, isOpen, onAssigned, onRemoved, onClose, products, shelf }) {
     const [query, setQuery] = useState('');
     const [selectedProduct, setSelectedProduct] = useState(null);
-    const [binNumber, setBinNumber] = useState(1);
-    const [layerNumber, setLayerNumber] = useState(1);
+    const [binNumber, setBinNumber] = useState(null);
+    const [layerNumber, setLayerNumber] = useState(null);
+    const stepRef = useRef(null);
+    const [searchState, setSearchState] = useState('idle');
     const [isSaving, setIsSaving] = useState(false);
     const [pendingRemoval, setPendingRemoval] = useState(null);
     const [remoteProducts, setRemoteProducts] = useState([]);
     useEffect(() => {
         let active = true;
+        setRemoteProducts([]);
+        if (!isOpen || selectedProduct || query.trim().length < 2) {
+            setSearchState('idle');
+            return;
+        }
+        setSearchState('loading');
         const timer = setTimeout(() => {
-            if (!isOpen || selectedProduct || query.trim().length < 2) { setRemoteProducts([]); return; }
-            getProductCatalog({ q: query.trim(), pageSize: 8, includeCategories: false }).then((data) => { if (active) setRemoteProducts(data.products || []); }).catch(() => { if (active) setRemoteProducts([]); });
+            getProductCatalog({ q: query.trim(), pageSize: 8, includeCategories: false }).then((data) => {
+                if (!active) return;
+                setRemoteProducts(data.products || []);
+                setSearchState('done');
+            }).catch(() => { if (active) setSearchState('error'); });
         }, 220);
         return () => { active = false; clearTimeout(timer); };
     }, [isOpen, query, selectedProduct]);
     useEffect(() => {
-        useLocator3DStore.setState({ assignmentPreview: isOpen && shelf && selectedProduct ? { shelfObjectId: shelf.id, layerNumber, binNumber, productId: selectedProduct.id } : null });
+        useLocator3DStore.setState({ assignmentPreview: isOpen && shelf && selectedProduct && layerNumber && binNumber ? { shelfObjectId: shelf.id, layerNumber, binNumber, productId: selectedProduct.id } : null });
         return () => useLocator3DStore.setState({ assignmentPreview: null });
     }, [binNumber, isOpen, layerNumber, selectedProduct, shelf]);
     const assignmentInFlight = useRef(false);
@@ -1157,18 +1168,29 @@ function ProductAssignmentModal({ canAssign = false, layoutContext, mutationLock
         setQuery(getProductPartNumber(selected || {}) || selected?.name || '');
         setSelectedProduct(selected || null);
         const existing = productLocations.find((location) => location.productId === selected?.id && locationBelongsToShelf(location, shelf));
-        setBinNumber(existing?.binNumber || 1);
-        setLayerNumber(existing?.layerNumber || 1);
+        setBinNumber(Number(existing?.binNumber) || null);
+        setLayerNumber(Number(existing?.layerNumber) || null);
     }, [isOpen, shelf, productLocations]);
 
     const assignedProducts = useMemo(() => productLocations.filter((location) => locationBelongsToShelf(location, shelf)), [productLocations, shelf]);
-    const currentProductLocation = assignedProducts.find((location) => String(location.productId) === String(selectedProduct?.id));
+    const previousLocation = selectedProduct && productLocations.find(location => String(location.productId) === String(selectedProduct.id));
+    const currentProductLocation = locationBelongsToShelf(previousLocation, shelf) ? previousLocation : null;
+    const layerCount = Math.max(1, Math.min(shelf?.layerCount || (shelf?.type === 'shelf-4-layer' ? 4 : 2), 12));
+    const binCount = Math.max(1, Math.min(shelf?.binCount || 1, SHELF_BIN_RANGE.MAX));
+    useEffect(() => {
+        if (isOpen) stepRef.current?.focus();
+    }, [isOpen, selectedProduct]);
     const countLayerAssignments = (layer) => assignedProducts.filter((location) => (
         Number(location.layerNumber || 1) === layer
         && String(location.productId) !== String(selectedProduct?.id)
     )).length;
-    const layerAtCapacity = countLayerAssignments(layerNumber) >= getShelfLayerCapacity(shelf, layerNumber)
-        && !(currentProductLocation && Number(currentProductLocation.layerNumber || 1) === layerNumber);
+    const layers = Array.from({ length: layerCount }, (_, index) => {
+        const layer = layerCount - index;
+        const free = getShelfLayerCapacity(shelf, layer) - countLayerAssignments(layer);
+        const existingHere = Number(currentProductLocation?.layerNumber) === layer;
+        return { layer, free, existingHere, full: free <= 0 && !existingHere };
+    });
+    const layerAtCapacity = layers.find(item => item.layer === layerNumber)?.full;
 
     const results = useMemo(() => {
         const normalized = query.trim().toLowerCase();
@@ -1184,7 +1206,8 @@ function ProductAssignmentModal({ canAssign = false, layoutContext, mutationLock
         ].filter(Boolean).join(' ').toLowerCase().includes(normalized)).slice(0, 6);
     }, [products, query, remoteProducts]);
 
-    const validSlot = Number.isInteger(layerNumber) && layerNumber >= 1 && layerNumber <= Number(shelf?.layerCount || (shelf?.type === 'shelf-4-layer' ? 4 : 2)) && Number.isInteger(binNumber) && binNumber >= 1 && binNumber <= Number(shelf?.binCount || 1) && !layerAtCapacity;
+    const validSlot = Number.isInteger(layerNumber) && layerNumber >= 1 && layerNumber <= layerCount
+        && Number.isInteger(binNumber) && binNumber >= 1 && binNumber <= binCount && !layerAtCapacity;
     const saveAssignment = async () => {
         if (!canAssign || !validSlot || !shelf || !selectedProduct || assignmentInFlight.current || mutationLock?.current) {
             return;
@@ -1240,20 +1263,21 @@ function ProductAssignmentModal({ canAssign = false, layoutContext, mutationLock
     };
 
     return (
-        <Modal isOpen={isOpen} onClose={() => { if (!assignmentInFlight.current) onClose(); }} size="md" title={shelf ? (canAssign ? 'Assign product to ' : 'Products in ') + shelf.name : 'Shelf products'}>
+        <Modal isOpen={isOpen} onClose={() => { if (!assignmentInFlight.current) onClose(); }} size="md" title={canAssign ? 'Assign product' : 'Shelf products'}>
             <div className="space-y-4">
-                <div className="rounded-xl border border-blue-100 bg-blue-50/70 p-3">
-                    <p className="text-xs font-black text-blue-950">{shelf?.name || 'Shelf'}</p>
-                    <p className="mt-1 text-[11px] font-semibold leading-5 text-blue-700">
-                        Floor {shelf?.floor || 1} · Aisle {normalizeAisle(shelf?.aisle) || '-'} · Shelf {shelf?.shelfNumber || '-'} · {shelf?.layerCount || 1} layers · {shelf?.binCount || 0} bins
+                <div className="rounded-xl border border-blue-100 bg-blue-50 p-3">
+                    <p className="text-sm font-bold text-blue-900">
+                        Floor {shelf?.floor || 1} · Aisle {normalizeAisle(shelf?.aisle) || 'A'} · Shelf {shelf?.shelfNumber || 1}
                     </p>
-                    {shelf?.description && <p className="mt-2 text-[11px] font-medium leading-5 text-slate-600">{shelf.description}</p>}
+                    <p className="mt-1 break-words text-xs text-slate-600">Shelf name: {shelf?.name || 'Shelf'}</p>
+                    {shelf?.description && <p className="mt-2 text-xs text-slate-600">{shelf.description}</p>}
                 </div>
-                {canAssign && <>
-                <p className="text-sm leading-6 text-slate-600">Choose a product, then its layer and bin. Layer 1 is the bottom level. Bin numbers run from left to right when facing the shelf.</p>
+                {canAssign && !selectedProduct && (
                 <div>
-                    <label className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500" htmlFor="assignment-product">Product</label>
+                    <label className="text-sm font-bold text-slate-900" htmlFor="assignment-product">Step 1 of 2 · Find a product</label>
                     <input
+                        ref={stepRef}
+                        autoComplete="off"
                         className="mt-2 h-11 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none focus:border-blue-400 focus:bg-white"
                         id="assignment-product"
                         disabled={isSaving}
@@ -1275,8 +1299,8 @@ function ProductAssignmentModal({ canAssign = false, layoutContext, mutationLock
                                         setSelectedProduct(product);
                                         setQuery(getProductPartNumber(product) || product.name || '');
                                         const existing = productLocations.find((location) => location.productId === product.id && locationBelongsToShelf(location, shelf));
-                                        setBinNumber(existing?.binNumber || 1);
-                                        setLayerNumber(existing?.layerNumber || 1);
+                                        setBinNumber(Number(existing?.binNumber) || null);
+                                        setLayerNumber(Number(existing?.layerNumber) || null);
                                     }}
                                     type="button"
                                 >
@@ -1288,49 +1312,82 @@ function ProductAssignmentModal({ canAssign = false, layoutContext, mutationLock
                             ))}
                         </div>
                     )}
+                    <p role="status" className="mt-2 text-xs text-slate-600">
+                        {searchState === 'error' ? 'Could not search the full catalog. Check your connection and try again.'
+                            : results.length ? 'Select a product to choose its location.'
+                            : searchState === 'loading' ? 'Searching…'
+                            : query.trim().length < 2 ? 'Type at least two characters to search the catalog.'
+                            : 'No matches. Try a different part number or name.'}
+                    </p>
                 </div>
-                <div>
-                    <label className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500" htmlFor="assignment-layer">Layer</label>
-                    <select
-                        className="mt-2 h-11 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none focus:border-blue-400 focus:bg-white"
-                        id="assignment-layer"
-                        disabled={isSaving}
-                        onChange={(event) => setLayerNumber(Number(event.target.value))}
-                        value={layerNumber}
-                    >
-                        {Array.from({ length: Math.max(1, Math.min(shelf?.layerCount || 1, 12)) }, (_, index) => index + 1).map((layer) => {
-                            const layerCount = countLayerAssignments(layer);
-                            const capacity = getShelfLayerCapacity(shelf, layer);
-                            const existingHere = currentProductLocation && Number(currentProductLocation.layerNumber || 1) === layer;
-                            const full = layerCount >= capacity && !existingHere;
-                            const projectedCount = layerCount + (selectedProduct ? 1 : 0);
-                            return <option disabled={full} key={layer} value={layer}>Layer {layer}{layer === 1 ? ' (bottom)' : ''} · {projectedCount}/{capacity}{full ? ' · full' : ''}</option>;
-                        })}
-                    </select>
-                </div>
-                <div>
-                    <label className="text-xs font-bold uppercase tracking-[0.12em] text-slate-500" htmlFor="assignment-bin">Bin</label>
-                    <select
-                        className="mt-2 h-11 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-medium text-slate-900 outline-none focus:border-blue-400 focus:bg-white"
-                        id="assignment-bin"
-                        disabled={isSaving}
-                        onChange={(event) => setBinNumber(Number(event.target.value))}
-                        value={binNumber}
-                    >
-                        {Array.from({ length: Math.max(1, Math.min(shelf?.binCount || 1, SHELF_BIN_RANGE.MAX)) }, (_, index) => index + 1).map((bin) => (
-                            <option key={bin} value={bin}>Bin {bin}</option>
-                        ))}
-                    </select>
-                </div>
-                {selectedProduct && <div className="rounded-xl border border-violet-200 bg-violet-50 p-3 text-sm text-violet-950">
-                    <p className="font-bold">Assignment preview — not saved yet</p><p className="mt-1">{formatProductLocationLabel({ floor: shelf?.floor, aisle: shelf?.aisle, shelfNumber: shelf?.shelfNumber, layerNumber, binNumber })}</p>
-                    <div className="mt-2 grid gap-1" style={{ gridTemplateColumns: `repeat(${Math.min(8, Number(shelf?.binCount || 1))}, minmax(0, 1fr))` }}>{Array.from({ length: Number(shelf?.binCount || 1) }, (_, i) => <button type="button" key={i + 1} disabled={isSaving} onClick={() => setBinNumber(i + 1)} aria-label={`Preview bin ${i + 1}`} aria-pressed={binNumber === i + 1} className={`min-h-11 rounded border text-xs font-bold ${binNumber === i + 1 ? 'border-violet-700 bg-violet-600 text-white' : 'border-violet-200 bg-white'}`}>{i + 1}</button>)}</div>
-                    <p className="mt-2 text-xs">Layer capacity after this assignment: {countLayerAssignments(layerNumber) + (selectedProduct ? 1 : 0)} / {getShelfLayerCapacity(shelf, layerNumber)} products.</p>
-                    {layerAtCapacity && <p role="status" className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs font-semibold text-amber-900">This layer is full. Choose another layer or increase its capacity in Edit Mode.</p>}
-                </div>}
+                )}
+                {canAssign && selectedProduct && <>
+                    <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0 break-words">
+                            <p className="font-mono text-xs font-bold text-blue-700">{getProductPartNumber(selectedProduct)}</p>
+                            <p className="text-sm font-bold text-slate-900">{selectedProduct.name || 'Unnamed product'}</p>
+                        </div>
+                        <Button disabled={isSaving} onClick={() => {
+                            setSelectedProduct(null);
+                            setQuery('');
+                            setLayerNumber(null);
+                            setBinNumber(null);
+                        }}>Change product</Button>
+                    </div>
+                    {previousLocation && <p className="text-xs text-slate-600">
+                        Current location: {formatProductLocationLabel(previousLocation)}. Saving will replace this location.
+                    </p>}
+                    <div>
+                        <h3 ref={stepRef} tabIndex={-1} className="text-sm font-bold text-slate-900 outline-none">Step 2 of 2 · Choose a layer and bin</h3>
+                        <p className="mt-1 text-xs text-slate-600">Face the shelf. Layer 1 is at the bottom.</p>
+                        <div className="mt-3 grid gap-1.5 rounded-xl border border-slate-200 bg-slate-50 p-2" role="group" aria-label="Layers">
+                            {layers.map(({ layer, free, existingHere, full }) => {
+                                const selected = layerNumber === layer;
+                                return <Button key={layer} aria-label={`Layer ${layer}`} aria-pressed={selected}
+                                    aria-describedby={`layer-capacity-${layer}`} disabled={isSaving || full}
+                                    className="min-h-11 justify-between" tone={selected ? 'primary' : 'secondary'}
+                                    onClick={() => {
+                                        if (selected) return;
+                                        setLayerNumber(layer);
+                                        setBinNumber(null);
+                                    }}>
+                                    Layer {layer}{layer === 1 && ' (bottom)'}
+                                    <span id={`layer-capacity-${layer}`} className="ml-auto font-medium">
+                                        {full ? 'Full' : existingHere ? 'Current layer' : `${free} free`}
+                                    </span>
+                                </Button>;
+                            })}
+                        </div>
+                    </div>
+                    {layers.every(item => item.full) && (
+                        <p role="status" className="text-sm text-amber-800">This shelf is full. Cancel and select another shelf.</p>
+                    )}
+                    {layerNumber && !layerAtCapacity && <fieldset>
+                        <legend className="text-sm font-bold text-slate-900">Choose a bin on layer {layerNumber}</legend>
+                        <p className="mt-1 text-xs text-slate-600">Count from left to right. Bins can hold multiple products.</p>
+                        <div className="mt-2 grid grid-cols-4 gap-1.5 sm:grid-cols-6">
+                            {Array.from({ length: binCount }, (_, index) => {
+                                const bin = index + 1;
+                                const count = assignedProducts.filter(item => Number(item.layerNumber) === layerNumber && Number(item.binNumber) === bin).length;
+                                return <Button key={bin} disabled={isSaving} aria-label={`Bin ${bin}`}
+                                    aria-pressed={binNumber === bin} aria-describedby={`bin-count-${bin}`}
+                                    tone={binNumber === bin ? 'primary' : 'secondary'}
+                                    className="min-w-0 flex-col gap-0.5 px-1 py-2" onClick={() => setBinNumber(bin)}>
+                                    {bin}
+                                    <span id={`bin-count-${bin}`} className="whitespace-nowrap text-[10px] font-medium">
+                                        {count ? `${count} ${count === 1 ? 'item' : 'items'}` : 'Empty'}
+                                    </span>
+                                </Button>;
+                            })}
+                        </div>
+                    </fieldset>}
+                    {validSlot && <div role="status" className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+                        <p className="font-bold">Review location</p>
+                        <p className="mt-1">{formatProductLocationLabel({ floor: shelf?.floor, aisle: shelf?.aisle || 'A', shelfNumber: shelf?.shelfNumber || 1, layerNumber, binNumber })}</p>
+                    </div>}
                 </>}
-                <div className="rounded-xl border border-slate-100 bg-slate-50 p-3">
-                    <p className="text-[10px] font-black uppercase tracking-[0.14em] text-slate-500">Current shelf map</p>
+                <details open={!canAssign || undefined} className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                    <summary className="cursor-pointer text-xs font-semibold text-slate-600">Current shelf map ({assignedProducts.length})</summary>
                     <div className="mt-2 space-y-1.5">
                         {assignedProducts.map((location) => (
                             <div className="flex items-start justify-between gap-2 rounded-lg bg-white px-2 py-1.5" key={location.productId}>
@@ -1349,7 +1406,7 @@ function ProductAssignmentModal({ canAssign = false, layoutContext, mutationLock
                         ))}
                         {!assignedProducts.length && <p className="text-xs text-slate-400">No products assigned yet.</p>}
                     </div>
-                </div>
+                </details>
                 <div className="flex justify-end gap-2 pt-1">
                     <Button disabled={isSaving} onClick={onClose}>Cancel</Button>
                     {canAssign && <Button disabled={!selectedProduct || !validSlot || isSaving} onClick={() => void saveAssignment()} tone="primary">
