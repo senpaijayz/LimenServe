@@ -113,6 +113,13 @@ describe('3D Locator rebuild', () => {
         await screen.findByText(/Brake Pad has no saved shelf and bin location yet/i);
         expect(useLocator3DStore.getState().locatedProduct).toBeNull();
         expect(useLocator3DStore.getState().selectedProductForLocation?.id).toBe('product-2');
+        const setLocation = await screen.findByRole('button', { name: 'Set location' });
+        fireEvent.click(setLocation);
+        const picker = screen.getByLabelText('Choose shelf for assignment');
+        expect(document.activeElement).toBe(picker);
+        fireEvent.change(picker, { target: { value: 'shelf-4-a' } });
+        expect((await screen.findByRole('dialog')).textContent).toContain('Brake Pad');
+        expect(screen.getByRole('button', { name: 'Save location' }).disabled).toBe(true);
     });
 
     it('keeps design mode canvas-first while supporting add, direct transforms, and save', async () => {

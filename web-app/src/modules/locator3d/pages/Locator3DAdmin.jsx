@@ -1510,6 +1510,7 @@ export default function Locator3DAdmin() {
 
     const [autosaveSnapshot, setAutosaveSnapshot] = useState(null);
     const [assignmentShelf, setAssignmentShelf] = useState(null);
+    const shelfPicker = useRef(null);
     const [isLoadingLayout, setIsLoadingLayout] = useState(false);
     const [isLoadingProducts, setIsLoadingProducts] = useState(false);
     const [isSavingLayout, setIsSavingLayout] = useState(false);
@@ -1697,6 +1698,7 @@ export default function Locator3DAdmin() {
             locateProduct(null);
             setLocationNotice({
                 message: 'This product has no saved shelf and bin location yet.',
+                unassigned: details,
                 tone: 'warning',
             });
             warning('This product does not have a saved 3D bin location yet.');
@@ -1946,7 +1948,8 @@ export default function Locator3DAdmin() {
                     locateProduct(null);
                     setSelectedProductForLocation(product);
                     setLocationNotice({
-                        message: product.name + ' has no saved shelf and bin location yet.',
+                        message: location ? 'The saved shelf is missing from this layout.' : product.name + ' has no saved shelf and bin location yet.',
+                        unassigned: location ? null : product,
                         tone: 'warning',
                     });
                 }
@@ -2128,9 +2131,33 @@ export default function Locator3DAdmin() {
                 <Button onClick={returnToEditor} tone="primary">{readOnlyReturnLabel}</Button>
             </section>}
 
+            {locationNotice.unassigned && !isLoadingLayout && (
+                <section className="flex flex-wrap items-center gap-3 rounded-xl border border-amber-200 bg-amber-50 p-4">
+                    <div className="min-w-0 flex-1 basis-56">
+                        <h2 className="break-words text-sm font-bold text-amber-900">
+                            Location not set · {locationNotice.unassigned.sku} {locationNotice.unassigned.name}
+                        </h2>
+                        <p className="mt-1 text-sm text-slate-700">
+                            {!canEditLayout ? 'Ask an administrator to assign this product to a shelf.'
+                                : readOnlyLayout || !currentLayout?.id ? 'Open an editable stockroom layout to assign this product.'
+                                : hasUnsavedChanges ? 'Save your layout changes before assigning this product.'
+                                : 'Choose a shelf below or select one on the map, then pick a layer and bin.'}
+                        </p>
+                    </div>
+                    {canEditLayout && !readOnlyLayout && currentLayout?.id && !hasUnsavedChanges && (
+                        <Button tone="primary" disabled={isSavingLayout} onClick={() => {
+                            setSelectedProductForLocation(locationNotice.unassigned);
+                            const picker = shelfPicker.current;
+                            picker?.focus();
+                            picker?.scrollIntoView?.({ block: 'center' });
+                            try { picker?.showPicker?.(); } catch { /* Keyboard selection remains available. */ }
+                        }}>Set location</Button>
+                    )}
+                </section>
+            )}
             <div className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-3">
                 <label className="min-w-0 flex-1 text-xs font-bold text-slate-600">Open shelf / assign location
-                    <select aria-label="Choose shelf for assignment" className="mt-1 min-h-11 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm" disabled={Boolean(readOnlyLayout)} value="" onChange={(e) => setAssignmentShelf(sceneObjects.find((o) => o.id === e.target.value) || null)}>
+                    <select ref={shelfPicker} aria-label="Choose shelf for assignment" className="mt-1 min-h-11 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm" disabled={Boolean(readOnlyLayout)} value="" onChange={(e) => setAssignmentShelf(sceneObjects.find((o) => o.id === e.target.value) || null)}>
                         <option value="">Choose floor, aisle and shelf…</option>{sceneObjects.filter(isShelfObject).map((o) => <option key={o.id} value={o.id}>Floor {o.floor} · Aisle {o.aisle} · Shelf {o.shelfNumber} — {o.name}</option>)}
                     </select>
                 </label>
